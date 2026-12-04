@@ -64,10 +64,14 @@ type Client struct {
 }
 
 /*
-NewClient opens the configured bucket and starts drain loops. The client
-context survives parent cancel so Close can finish queued uploads.
+NewClient opens the configured bucket and starts drain loops. Empty endpoint
+disables storage and returns nil immediately without network or disk I/O.
 */
 func NewClient(parent context.Context, bucket, endpoint, region string) *Client {
+	if strings.TrimSpace(endpoint) == "" {
+		return nil
+	}
+
 	// Survive parent cancel (SIGINT) so Close can still finish uploads.
 	ctx, cancel := context.WithCancel(context.WithoutCancel(parent))
 

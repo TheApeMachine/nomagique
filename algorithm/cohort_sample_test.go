@@ -191,6 +191,59 @@ func TestPriceAtCohortForwardFills(testingTB *testing.T) {
 	})
 }
 
+func TestCohortSampleMixedCadenceFlatPrintsAndPerPeerBoard(testingTB *testing.T) {
+	Convey("Given mixed high-frequency peers and slower target altcoin with flat prints", testingTB, func() {
+		sample := NewCohortSample(CohortSampleConfig{BarInterval: 10 * time.Second})
+		cohort := equation.NewCohort()
+		base := time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC)
+
+		btcPx, solPx, ethPx, altPx, lagPx := 100.0, 20.0, 50.0, 10.0, 30.0
+		// BTC, SOL, and ALT share market-wide 30s impulse waves (bar%3 == 2), while
+		// ALT prints flat on the remaining 2/3 of bars so median(|r|) == 0 without mean fallback.
+		for bar := range 20 {
+			impulse := 0.0
+			if bar%3 == 2 {
+				impulse = 1.0
+			}
+			btcPx *= 1 + 0.002 + 0.012*impulse
+			solPx *= 1 + 0.002 + 0.015*impulse
+			ethPx *= 1 + 0.001 + 0.003*float64(bar%2)
+			altPx *= 1 + 0.04*impulse
+			lagPx *= 1 - 0.003*impulse
+
+			for sub := range 5 {
+				ts := base.Add(time.Duration(bar)*10*time.Second + time.Duration(sub)*time.Second)
+				_, _, err := sample.Measure(cohortSampleTicker("BTC/USD", btcPx, ts))
+				So(err, ShouldBeNil)
+				_, _, err = sample.Measure(cohortSampleTicker("SOL/USD", solPx, ts))
+				So(err, ShouldBeNil)
+				_, _, err = sample.Measure(cohortSampleTicker("ETH/USD", ethPx, ts))
+				So(err, ShouldBeNil)
+			}
+
+			tsBar := base.Add(time.Duration(bar) * 10 * time.Second)
+			_, _, err := sample.Measure(cohortSampleTicker("LEADER/USD", altPx, tsBar))
+			So(err, ShouldBeNil)
+			_, _, err = sample.Measure(cohortSampleTicker("LAGGARD/USD", lagPx, tsBar))
+			So(err, ShouldBeNil)
+		}
+
+		frames, err := sample.EmitMany([]string{"LEADER/USD", "LAGGARD/USD"})
+		So(err, ShouldBeNil)
+
+		leaderFrame, ok := frames["LEADER/USD"]
+		So(ok, ShouldBeTrue)
+		// peerCorrelations count is bounded by peer count (5), not P*(P-1)/2 (10).
+		So(leaderFrame.Features[2], ShouldBeLessThanOrEqualTo, 5)
+
+		out, err := cohort.Measure(leaderFrame)
+		So(err, ShouldBeNil)
+		So(out.Eligible, ShouldBeTrue)
+		So(out.HerdScore, ShouldBeGreaterThan, 0)
+		So(out.PeakScore, ShouldBeGreaterThan, 0)
+	})
+}
+
 func BenchmarkCohortSample(testingTB *testing.B) {
 	sample := NewCohortSample()
 	base := time.Date(2026, 5, 30, 12, 0, 0, 0, time.UTC)

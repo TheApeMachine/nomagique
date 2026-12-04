@@ -10,7 +10,6 @@ import (
 	"github.com/theapemachine/nomagique/equation"
 	"github.com/theapemachine/nomagique/statistic"
 	"github.com/theapemachine/nomagique/utils"
-	"gonum.org/v1/gonum/stat"
 )
 
 /*
@@ -23,9 +22,10 @@ cohortHistoryCap bounds sampling or gates so equation feature frames stay well-p
 cohortMinimumWindow bounds sampling or gates so equation feature frames stay well-posed for symm envelope wiring.
 */
 const (
-	cohortMinimumWindow = 2
-	cohortMinimumPeers  = 1
-	cohortHistoryCap    = 128
+	cohortMinimumWindow      = 2
+	cohortMinimumPeers       = 1
+	cohortHistoryCap         = 128
+	defaultCohortBarInterval = time.Second
 	// maxCohortPeers caps the all-pairs matrix. Full-board 605² peer math on
 	// every disruptor tick freezes the signal ring; herd classification only
 	// needs a deep peer sample.
@@ -44,10 +44,11 @@ type CohortSample struct {
 }
 
 /*
-CohortSampleConfig controls only structural history retention.
+CohortSampleConfig controls history retention and bar bucketing cadence.
 */
 type CohortSampleConfig struct {
-	HistoryCap int
+	HistoryCap  int
+	BarInterval time.Duration
 }
 
 /*
@@ -64,6 +65,7 @@ cohortSymbol holds per-symbol sampling state that feeds equation Measure and Map
 */
 type cohortSymbol struct {
 	lastPrice float64
+	lastAt    int64
 	prices    []float64
 	returns   []float64
 	times     []int64
@@ -83,15 +85,24 @@ func NewCohortSample(config ...CohortSampleConfig) *CohortSample {
 cohortSampleConfig supports algorithm sampling that supplies equation inputs symm maps into runtime.Envelope.
 */
 func cohortSampleConfig(config []CohortSampleConfig) CohortSampleConfig {
+	resolved := CohortSampleConfig{
+		HistoryCap:  cohortHistoryCap,
+		BarInterval: defaultCohortBarInterval,
+	}
+
 	if len(config) == 0 {
-		return CohortSampleConfig{HistoryCap: cohortHistoryCap}
+		return resolved
 	}
 
-	if config[0].HistoryCap < cohortMinimumWindow {
-		config[0].HistoryCap = cohortHistoryCap
+	if config[0].HistoryCap >= cohortMinimumWindow {
+		resolved.HistoryCap = config[0].HistoryCap
 	}
 
-	return config[0]
+	if config[0].BarInterval > 0 {
+		resolved.BarInterval = config[0].BarInterval
+	}
+
+	return resolved
 }
 
 /*
@@ -291,8 +302,9 @@ always including mustInclude, preferring the deepest return rings.
 */
 func (cohortSample *CohortSample) peerUniverse(mustInclude []string) []string {
 	type ranked struct {
-		name  string
-		depth int
+		name   string
+		depth  int
+		lastAt int64
 	}
 
 	must := make(map[string]struct{}, len(mustInclude))
@@ -311,12 +323,25 @@ func (cohortSample *CohortSample) peerUniverse(mustInclude []string) []string {
 			continue
 		}
 
-		candidates = append(candidates, ranked{name: name, depth: len(state.returns)})
+		lastAt := state.lastAt
+		if lastAt == 0 && len(state.times) > 0 {
+			lastAt = state.times[len(state.times)-1]
+		}
+
+		candidates = append(candidates, ranked{
+			name:   name,
+			depth:  len(state.returns),
+			lastAt: lastAt,
+		})
 	}
 
 	sort.Slice(candidates, func(i, j int) bool {
 		if candidates[i].depth != candidates[j].depth {
 			return candidates[i].depth > candidates[j].depth
+		}
+
+		if candidates[i].lastAt != candidates[j].lastAt {
+			return candidates[i].lastAt > candidates[j].lastAt
 		}
 
 		return candidates[i].name < candidates[j].name
@@ -398,26 +423,40 @@ func (cohortSample *CohortSample) sample(input CohortSampleInput) (cohortTick, e
 */
 func (cohortSample *CohortSample) observe(tick cohortTick) {
 	symbolState := cohortSample.symbol(tick.name)
-
 	historyCap := cohortSample.historyCap()
+	barNanos := int64(cohortSample.config.BarInterval)
+	bucketAt := tick.at
+
+	if barNanos > 0 {
+		bucketAt = (tick.at / barNanos) * barNanos
+	}
+
+	if tick.at > symbolState.lastAt {
+		symbolState.lastAt = tick.at
+	}
 
 	if n := len(symbolState.times); n > 0 {
-		last := symbolState.times[n-1]
+		lastIdx := n - 1
+		last := symbolState.times[lastIdx]
 
-		if tick.at < last {
+		if bucketAt < last {
 			return
 		}
 
-		if tick.at == last {
-			symbolState.prices[len(symbolState.prices)-1] = tick.price
+		if bucketAt == last {
+			symbolState.prices[lastIdx] = tick.price
 			symbolState.lastPrice = tick.price
+
+			if lastIdx > 0 && len(symbolState.returns) > 0 && symbolState.prices[lastIdx-1] > 0 {
+				symbolState.returns[len(symbolState.returns)-1] = math.Log(tick.price / symbolState.prices[lastIdx-1])
+			}
 
 			return
 		}
 	}
 
 	symbolState.prices = utils.AppendRingFloat(symbolState.prices, tick.price, historyCap)
-	symbolState.times = appendRingInt64(symbolState.times, tick.at, historyCap)
+	symbolState.times = appendRingInt64(symbolState.times, bucketAt, historyCap)
 
 	if symbolState.lastPrice > 0 && tick.price > 0 {
 		ratio := tick.price / symbolState.lastPrice
@@ -539,6 +578,7 @@ func (cohortSample *CohortSample) peerBoard(
 	windowStart := currentTime - int64(window)*gridInterval
 	peerCorrelations := make([]float64, 0, len(symbols))
 	peerEnergies := make([]float64, 0, len(symbols))
+	perSymbol := make([][]float64, len(symbols))
 
 	for _, symbol := range symbols {
 		symbolState := cohortSample.symbols[symbol]
@@ -560,8 +600,15 @@ func (cohortSample *CohortSample) peerBoard(
 			)
 
 			if ok {
-				peerCorrelations = append(peerCorrelations, correlation)
+				perSymbol[leftIndex] = append(perSymbol[leftIndex], correlation)
+				perSymbol[rightIndex] = append(perSymbol[rightIndex], correlation)
 			}
+		}
+	}
+
+	for _, values := range perSymbol {
+		if medianCorr, ok := peerCorrelationQuantile(values); ok {
+			peerCorrelations = append(peerCorrelations, medianCorr)
 		}
 	}
 
@@ -646,303 +693,4 @@ func (cohortSample *CohortSample) currentTimeAmong(symbols []string) int64 {
 	}
 
 	return current
-}
-
-/*
-pairCorrelationCohort supports algorithm sampling that supplies equation inputs symm maps into runtime.Envelope.
-*/
-func pairCorrelationCohort(
-	left *cohortSymbol,
-	right *cohortSymbol,
-	gridInterval int64,
-	windowStart int64,
-	currentTime int64,
-	window int,
-) (float64, bool) {
-	leftGrid := gridReturnsCohort(left, gridInterval, windowStart, window)
-	rightGrid := gridReturnsCohort(right, gridInterval, windowStart, window)
-
-	if len(leftGrid) == window && len(rightGrid) == window {
-		if correlation, ok := pearsonCohort(leftGrid, rightGrid); ok {
-			return correlation, true
-		}
-	}
-
-	return hayashiYoshidaCohort(
-		returnIntervalsCohort(left, windowStart, currentTime),
-		returnIntervalsCohort(right, windowStart, currentTime),
-	)
-}
-
-/*
-gridReturnsCohort supports algorithm sampling that supplies equation inputs symm maps into runtime.Envelope.
-*/
-func gridReturnsCohort(
-	symbolState *cohortSymbol,
-	gridInterval int64,
-	windowStart int64,
-	window int,
-) []float64 {
-	if symbolState == nil ||
-		len(symbolState.prices) == 0 ||
-		gridInterval <= 0 ||
-		window < cohortMinimumWindow {
-		return nil
-	}
-
-	prices := make([]float64, 0, window+1)
-
-	for index := 0; index <= window; index++ {
-		cutoff := windowStart + int64(index)*gridInterval
-		price, ok := priceAtCohort(symbolState, cutoff)
-
-		if !ok {
-			return nil
-		}
-
-		prices = append(prices, price)
-	}
-
-	return logReturnsCohort(prices)
-}
-
-/*
-pearsonCohort supports algorithm sampling that supplies equation inputs symm maps into runtime.Envelope.
-*/
-func pearsonCohort(left, right []float64) (float64, bool) {
-	if len(left) != len(right) || len(left) < cohortMinimumWindow {
-		return 0, false
-	}
-
-	meanLeft := stat.Mean(left, nil)
-	meanRight := stat.Mean(right, nil)
-	var leftVariance float64
-	var rightVariance float64
-	var covariance float64
-
-	for index := range left {
-		leftDelta := left[index] - meanLeft
-		rightDelta := right[index] - meanRight
-
-		leftVariance += leftDelta * leftDelta
-		rightVariance += rightDelta * rightDelta
-		covariance += leftDelta * rightDelta
-	}
-
-	if leftVariance <= 0 || rightVariance <= 0 {
-		return 0, false
-	}
-
-	correlation := covariance / math.Sqrt(leftVariance*rightVariance)
-
-	if math.IsNaN(correlation) || math.IsInf(correlation, 0) {
-		return 0, false
-	}
-
-	return math.Max(-1, math.Min(1, correlation)), true
-}
-
-/*
-priceAtCohort forward-fills the last observed price at or before timestamp.
-Synthetic grid cutoffs almost never equal exchange trade times.
-*/
-func priceAtCohort(symbolState *cohortSymbol, timestamp int64) (float64, bool) {
-	if symbolState == nil || len(symbolState.times) == 0 {
-		return 0, false
-	}
-
-	var price float64
-	found := false
-
-	for index, observed := range symbolState.times {
-		if observed > timestamp {
-			break
-		}
-
-		if index >= len(symbolState.prices) {
-			continue
-		}
-
-		candidate := symbolState.prices[index]
-
-		if candidate <= 0 {
-			continue
-		}
-
-		price = candidate
-		found = true
-	}
-
-	return price, found
-}
-
-/*
-cohortFeatures supports algorithm sampling that supplies equation inputs symm maps into runtime.Envelope.
-*/
-func cohortFeatures(
-	window int,
-	barSpacingSeconds float64,
-	energy float64,
-	pairCorrelations, peerCorrelations, peerEnergies []float64,
-) []float64 {
-	features := []float64{
-		float64(window),
-		float64(len(pairCorrelations)),
-		float64(len(peerCorrelations)),
-		float64(len(peerEnergies)),
-		barSpacingSeconds,
-		energy,
-	}
-
-	features = append(features, pairCorrelations...)
-	features = append(features, peerCorrelations...)
-	features = append(features, peerEnergies...)
-
-	return features
-}
-
-/*
-appendRingInt64 supports algorithm sampling that supplies equation inputs symm maps into runtime.Envelope.
-*/
-func appendRingInt64(values []int64, value int64, capacity int) []int64 {
-	values = append(values, value)
-
-	if len(values) <= capacity {
-		return values
-	}
-
-	return values[len(values)-capacity:]
-}
-
-/*
-logReturnsCohort supports algorithm sampling that supplies equation inputs symm maps into runtime.Envelope.
-*/
-func logReturnsCohort(prices []float64) []float64 {
-	if len(prices) < 2 {
-		return nil
-	}
-
-	returns := make([]float64, 0, len(prices)-1)
-
-	for index := 1; index < len(prices); index++ {
-		if prices[index-1] <= 0 || prices[index] <= 0 {
-			continue
-		}
-
-		returns = append(returns, math.Log(prices[index]/prices[index-1]))
-	}
-
-	return returns
-}
-
-/*
-cohortReturnInterval holds per-symbol sampling state that feeds equation Measure and Map outputs into resonance features.
-*/
-type cohortReturnInterval struct {
-	start int64
-	end   int64
-	value float64
-}
-
-/*
-returnIntervalsCohort supports algorithm sampling that supplies equation inputs symm maps into runtime.Envelope.
-*/
-func returnIntervalsCohort(
-	symbolState *cohortSymbol,
-	windowStart int64,
-	currentTime int64,
-) []cohortReturnInterval {
-	if symbolState == nil || len(symbolState.times) < 2 {
-		return nil
-	}
-
-	intervals := make([]cohortReturnInterval, 0, len(symbolState.times)-1)
-
-	for index := 1; index < len(symbolState.times); index++ {
-		start := symbolState.times[index-1]
-		end := symbolState.times[index]
-
-		if end <= windowStart || start >= currentTime || end <= start {
-			continue
-		}
-
-		previous := symbolState.prices[index-1]
-		current := symbolState.prices[index]
-
-		if previous <= 0 || current <= 0 {
-			continue
-		}
-
-		intervals = append(intervals, cohortReturnInterval{
-			start: start,
-			end:   end,
-			value: math.Log(current / previous),
-		})
-	}
-
-	return intervals
-}
-
-/*
-hayashiYoshidaCohort supports algorithm sampling that supplies equation inputs symm maps into runtime.Envelope.
-*/
-func hayashiYoshidaCohort(
-	left []cohortReturnInterval,
-	right []cohortReturnInterval,
-) (float64, bool) {
-	if len(left) == 0 || len(right) == 0 {
-		return 0, false
-	}
-
-	covariance := 0.0
-	leftVariance := 0.0
-	rightVariance := 0.0
-
-	for _, interval := range left {
-		leftVariance += interval.value * interval.value
-	}
-
-	for _, interval := range right {
-		rightVariance += interval.value * interval.value
-	}
-
-	if leftVariance <= 0 || rightVariance <= 0 {
-		return 0, false
-	}
-
-	for _, leftInterval := range left {
-		for _, rightInterval := range right {
-			if leftInterval.start < rightInterval.end &&
-				rightInterval.start < leftInterval.end {
-				covariance += leftInterval.value * rightInterval.value
-			}
-		}
-	}
-
-	correlation := covariance / math.Sqrt(leftVariance*rightVariance)
-
-	if math.IsNaN(correlation) || math.IsInf(correlation, 0) {
-		return 0, false
-	}
-
-	return math.Max(-1, math.Min(1, correlation)), true
-}
-
-/*
-medianAbsoluteIntervalsCohort supports algorithm sampling that supplies equation inputs symm maps into runtime.Envelope.
-*/
-func medianAbsoluteIntervalsCohort(intervals []cohortReturnInterval) float64 {
-	absValues := make([]float64, 0, len(intervals))
-
-	for _, interval := range intervals {
-		absValues = append(absValues, math.Abs(interval.value))
-	}
-
-	median, ok := statistic.MedianOf(absValues)
-
-	if !ok {
-		return 0
-	}
-
-	return median
 }

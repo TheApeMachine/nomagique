@@ -10,22 +10,28 @@ import (
 	"github.com/theapemachine/nomagique/statistic"
 )
 
-/*
-defaultSurgeGate bounds sampling or gates so equation feature frames stay well-posed for symm envelope wiring.
-*/
-/*
-convictionMinPeers bounds sampling or gates so equation feature frames stay well-posed for symm envelope wiring.
-*/
 const (
-	convictionMinPeers  = 2
-	defaultSurgeGate    = 0.5
-	convictionFreshness = 30 * time.Second
+	convictionMinPeers         = 2
+	defaultSurgeGate           = 0.35
+	defaultConvictionWindow    = 5 * time.Minute
+	defaultConvictionFreshness = 2 * time.Minute
+	convictionBuckets          = 60
 )
+
+/*
+ConvictionSampleConfig sets rolling horizon, peer freshness, and surge gate.
+*/
+type ConvictionSampleConfig struct {
+	Window         time.Duration
+	Freshness      time.Duration
+	SurgeThreshold float64
+}
 
 /*
 ConvictionSample turns symbol price streams into Conviction inputs.
 */
 type ConvictionSample struct {
+	config  ConvictionSampleConfig
 	symbols *sync.Map
 }
 
@@ -38,6 +44,11 @@ type ConvictionSampleInput struct {
 	At     time.Time
 }
 
+type convictionPoint struct {
+	at    time.Time
+	price float64
+}
+
 /*
 convictionSymbol holds per-symbol sampling state that feeds equation Measure and Map outputs into resonance features.
 */
@@ -48,13 +59,42 @@ type convictionSymbol struct {
 	change  float64
 	ready   bool
 	cadence time.Duration
+	points  []convictionPoint
 }
 
 /*
 NewConvictionSample returns a board-breadth conviction sampler.
 */
-func NewConvictionSample() *ConvictionSample {
-	return &ConvictionSample{symbols: &sync.Map{}}
+func NewConvictionSample(config ...ConvictionSampleConfig) *ConvictionSample {
+	return &ConvictionSample{
+		config:  convictionSampleConfig(config),
+		symbols: &sync.Map{},
+	}
+}
+
+func convictionSampleConfig(configs []ConvictionSampleConfig) ConvictionSampleConfig {
+	resolved := ConvictionSampleConfig{
+		Window:         defaultConvictionWindow,
+		Freshness:      defaultConvictionFreshness,
+		SurgeThreshold: defaultSurgeGate,
+	}
+
+	if len(configs) == 0 {
+		return resolved
+	}
+
+	cfg := configs[0]
+	if cfg.Window > 0 {
+		resolved.Window = cfg.Window
+	}
+	if cfg.Freshness > 0 {
+		resolved.Freshness = cfg.Freshness
+	}
+	if cfg.SurgeThreshold > 0 {
+		resolved.SurgeThreshold = math.Min(1, cfg.SurgeThreshold)
+	}
+
+	return resolved
 }
 
 /*
@@ -87,23 +127,38 @@ func (sample *ConvictionSample) Measure(
 		return equation.ConvictionInput{}, false, nil
 	}
 
-	if symbol.last > 0 {
-		symbol.change = math.Log(input.Price / symbol.last)
-		if !symbol.at.IsZero() {
-			symbol.cadence = input.At.Sub(symbol.at)
-		}
-		symbol.ready = true
+	if len(symbol.points) == 0 {
+		symbol.points = append(symbol.points, convictionPoint{at: input.At, price: input.Price})
+		symbol.last = input.Price
+		symbol.at = input.At
+		symbol.mu.Unlock()
+		return equation.ConvictionInput{}, false, nil
 	}
 
+	step := max(time.Second, sample.config.Window/convictionBuckets)
+	bucket := input.At.UnixNano() / int64(step)
+	lastIdx := len(symbol.points) - 1
+	lastBucket := symbol.points[lastIdx].at.UnixNano() / int64(step)
+
+	if lastIdx > 0 && bucket == lastBucket {
+		symbol.points[lastIdx] = convictionPoint{at: input.At, price: input.Price}
+	}
+	if lastIdx == 0 || bucket != lastBucket {
+		symbol.points = append(symbol.points, convictionPoint{at: input.At, price: input.Price})
+	}
+
+	cutoff := input.At.Add(-sample.config.Window)
+	for len(symbol.points) > 2 && !symbol.points[1].at.After(cutoff) {
+		symbol.points = symbol.points[1:]
+	}
+
+	symbol.change = math.Log(input.Price / symbol.points[0].price)
+	symbol.cadence = input.At.Sub(symbol.at)
+	symbol.ready = true
 	symbol.last = input.Price
 	symbol.at = input.At
 	change := symbol.change
-	ready := symbol.ready
 	symbol.mu.Unlock()
-
-	if !ready {
-		return equation.ConvictionInput{}, false, nil
-	}
 
 	stats, ok := sample.statistics()
 	if !ok {
@@ -173,7 +228,7 @@ func (sample *ConvictionSample) statistics() (convictionStats, bool) {
 
 	alive := make([]peer, 0, len(peers))
 	for _, peer := range peers {
-		limit := convictionFreshness
+		limit := sample.config.Freshness
 
 		if peer.cadence > limit {
 			limit = peer.cadence
@@ -190,7 +245,7 @@ func (sample *ConvictionSample) statistics() (convictionStats, bool) {
 		return convictionStats{}, false
 	}
 
-	stats := convictionStats{surgeThreshold: defaultSurgeGate}
+	stats := convictionStats{surgeThreshold: sample.config.SurgeThreshold}
 	advances, declines := 0, 0
 	magnitudes := make([]float64, 0, len(alive))
 

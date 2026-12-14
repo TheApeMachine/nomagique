@@ -11,9 +11,13 @@
 #include <string>
 #include <unordered_map>
 
+static_assert(sizeof(GPEParams) == 44, "GPEParams ABI mismatch");
+static_assert(sizeof(SpectralModeParams) == 128, "SpectralModeParams ABI mismatch");
+
 constexpr NSUInteger kThreadsPerThreadgroup = 256;
 
 struct ManifoldBuffer {
+  ManifoldContext *ctx;
   id<MTLBuffer> mtl_buffer;
   uint64_t size_bytes;
 };
@@ -268,6 +272,55 @@ ManifoldContext *manifold_create_context(const char *metallib_path) {
                                    metallib_path);
 }
 
+static ManifoldContext *create_context_for_data(id<MTLDevice> device,
+                                                const void *bytes,
+                                                uint64_t length) {
+  if (!device || !bytes || length == 0)
+    return nullptr;
+  if (![device supportsFamily:MTLGPUFamilyApple8]) {
+    NSLog(
+        @"[Manifold] Native packed offender min/max requires Apple8+ on macOS");
+    return nullptr;
+  }
+
+  id<MTLCommandQueue> queue = [device newCommandQueue];
+  dispatch_data_t data = dispatch_data_create(
+      bytes, (size_t)length, dispatch_get_main_queue(),
+      DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+  NSError *err = nil;
+  id<MTLLibrary> lib = [device newLibraryWithData:data error:&err];
+  if (!lib) {
+    NSLog(@"[Manifold] Failed to load embedded metallib: %@",
+          err.localizedDescription);
+    return nullptr;
+  }
+
+  ManifoldContext *ctx = new ManifoldContext();
+  ctx->device = device;
+  ctx->command_queue = queue;
+  ctx->library = lib;
+  ctx->current_command_buffer = nil;
+  ctx->current_encoder = nil;
+  return ctx;
+}
+
+ManifoldContext *manifold_create_context_from_data(int32_t device,
+                                                   const void *bytes,
+                                                   uint64_t length) {
+  if (!bytes || length == 0)
+    return nullptr;
+  @autoreleasepool {
+    if (device < 0) {
+      return create_context_for_data(MTLCreateSystemDefaultDevice(), bytes,
+                                     length);
+    }
+    NSArray<id<MTLDevice>> *devs = capable_metal_devices();
+    if ((NSUInteger)device >= devs.count)
+      return nullptr;
+    return create_context_for_data(devs[(NSUInteger)device], bytes, length);
+  }
+}
+
 void manifold_destroy_context(ManifoldContext *ctx) {
   if (!ctx)
     return;
@@ -306,6 +359,7 @@ ManifoldBuffer *manifold_create_buffer(ManifoldContext *ctx, uint64_t bytes,
   }
 
   ManifoldBuffer *buf = new ManifoldBuffer();
+  buf->ctx = ctx;
   buf->mtl_buffer = mtl_buf;
   buf->size_bytes = bytes;
   return buf;
@@ -315,6 +369,7 @@ void manifold_destroy_buffer(ManifoldBuffer *buf) {
   if (!buf)
     return;
   @autoreleasepool {
+    buf->ctx = nullptr;
     buf->mtl_buffer = nil;
     delete buf;
   }
@@ -323,6 +378,14 @@ void manifold_destroy_buffer(ManifoldBuffer *buf) {
 void *manifold_get_buffer_pointer(ManifoldBuffer *buf) {
   if (!buf || !buf->mtl_buffer)
     return nullptr;
+  if (buf->ctx) {
+    if (buf->ctx->current_encoder || buf->ctx->current_command_buffer) {
+      buf->ctx->commit_and_wait();
+    }
+    if (!buf->ctx->error.empty()) {
+      return nullptr;
+    }
+  }
   return [buf->mtl_buffer contents];
 }
 
@@ -343,188 +406,8 @@ void manifold_clear_field(ManifoldContext *ctx, ManifoldBuffer *field) {
   k.buffer_barrier();
 }
 
-void manifold_thermo_reduce_energy_stats(ManifoldContext *ctx,
-                                         ManifoldBuffer *x,
-                                         ManifoldBuffer *out_stats) {
-  int64_t n = x->size_bytes / sizeof(float);
-  if (n <= 0)
-    return;
-  NSUInteger num_groups =
-      (n + kThreadsPerThreadgroup - 1) / kThreadsPerThreadgroup;
-
-  // Group scratch allocation
-  ManifoldBuffer *group_stats =
-      manifold_create_buffer(ctx, num_groups * 4 * sizeof(float), nullptr);
-
-  {
-    KernelDispatch k(ctx, "reduce_float_stats_pass1");
-    k.set_buffer(x, 0);
-    k.set_buffer(group_stats, 1);
-    uint32_t nu = (uint32_t)n;
-    k.set_bytes(nu, 2);
-    k.dispatch_groups(num_groups, kThreadsPerThreadgroup);
-  }
-  {
-    KernelDispatch k(ctx, "reduce_float_stats_finalize");
-    k.set_buffer(group_stats, 0);
-    k.set_buffer(out_stats, 1);
-    uint32_t gu = (uint32_t)num_groups;
-    k.set_bytes(gu, 2);
-    k.dispatch_groups(1, kThreadsPerThreadgroup);
-  }
-  manifold_destroy_buffer(group_stats);
-}
-
 // ----------------------------------------------------------------------------
-// 2. PIC & Sort-Based Scatter
-// ----------------------------------------------------------------------------
-void manifold_scatter_compute_cell_idx(ManifoldContext *ctx,
-                                       ManifoldBuffer *particle_pos,
-                                       ManifoldBuffer *particle_cell_idx,
-                                       int64_t gx, int64_t gy, int64_t gz,
-                                       float grid_spacing) {
-  int64_t n = particle_pos->size_bytes / (3 * sizeof(float));
-  if (n == 0)
-    return;
-  SortScatterParams prm = {(uint32_t)n,        (uint32_t)(gx * gy * gz),
-                           (uint32_t)gx,       (uint32_t)gy,
-                           (uint32_t)gz,       grid_spacing,
-                           1.0f / grid_spacing};
-  KernelDispatch k(ctx, "scatter_compute_cell_idx");
-  k.set_buffer(particle_pos, 0);
-  k.set_buffer(particle_cell_idx, 1);
-  k.set_bytes(prm, 2);
-  k.buffer_barrier();
-  k.dispatch_1d(n);
-  k.buffer_barrier();
-}
-
-void manifold_scatter_count_cells(ManifoldContext *ctx,
-                                  ManifoldBuffer *particle_cell_idx,
-                                  ManifoldBuffer *cell_counts, int64_t gx,
-                                  int64_t gy, int64_t gz, float grid_spacing) {
-  int64_t n = particle_cell_idx->size_bytes / sizeof(uint32_t);
-  if (n == 0)
-    return;
-  SortScatterParams prm = {(uint32_t)n,        (uint32_t)(gx * gy * gz),
-                           (uint32_t)gx,       (uint32_t)gy,
-                           (uint32_t)gz,       grid_spacing,
-                           1.0f / grid_spacing};
-  KernelDispatch k(ctx, "scatter_count_cells");
-  k.set_buffer(particle_cell_idx, 0);
-  k.set_buffer(cell_counts, 1);
-  k.set_bytes(prm, 2);
-  k.buffer_barrier();
-  k.dispatch_1d(n);
-  k.buffer_barrier();
-}
-
-void manifold_scatter_reorder_particles(
-    ManifoldContext *ctx, ManifoldBuffer *pos_in, ManifoldBuffer *vel_in,
-    ManifoldBuffer *mass_in, ManifoldBuffer *heat_in, ManifoldBuffer *energy_in,
-    ManifoldBuffer *particle_cell_idx, ManifoldBuffer *cell_starts,
-    ManifoldBuffer *cell_offsets, ManifoldBuffer *pos_out,
-    ManifoldBuffer *vel_out, ManifoldBuffer *mass_out, ManifoldBuffer *heat_out,
-    ManifoldBuffer *energy_out, ManifoldBuffer *sorted_original_idx, int64_t gx,
-    int64_t gy, int64_t gz, float grid_spacing) {
-  int64_t n = pos_in->size_bytes / (3 * sizeof(float));
-  if (n == 0)
-    return;
-  SortScatterParams prm = {(uint32_t)n,        (uint32_t)(gx * gy * gz),
-                           (uint32_t)gx,       (uint32_t)gy,
-                           (uint32_t)gz,       grid_spacing,
-                           1.0f / grid_spacing};
-  KernelDispatch k(ctx, "scatter_reorder_particles");
-  k.set_buffer(pos_in, 0);
-  k.set_buffer(vel_in, 1);
-  k.set_buffer(mass_in, 2);
-  k.set_buffer(heat_in, 3);
-  k.set_buffer(energy_in, 4);
-  k.set_buffer(particle_cell_idx, 5);
-  k.set_buffer(cell_starts, 6);
-  k.set_buffer(cell_offsets, 7);
-  k.set_buffer(pos_out, 8);
-  k.set_buffer(vel_out, 9);
-  k.set_buffer(mass_out, 10);
-  k.set_buffer(heat_out, 11);
-  k.set_buffer(energy_out, 12);
-  k.set_buffer(sorted_original_idx, 13);
-  k.set_bytes(prm, 14);
-  k.buffer_barrier();
-  k.dispatch_1d(n);
-  k.buffer_barrier();
-}
-
-void manifold_scatter_sorted(ManifoldContext *ctx, ManifoldBuffer *pos,
-                             ManifoldBuffer *vel, ManifoldBuffer *mass,
-                             ManifoldBuffer *heat, ManifoldBuffer *energy,
-                             ManifoldBuffer *rho_field,
-                             ManifoldBuffer *mom_field, ManifoldBuffer *E_field,
-                             int64_t gx, int64_t gy, int64_t gz,
-                             float grid_spacing) {
-  int64_t n = pos->size_bytes / (3 * sizeof(float));
-  if (n == 0)
-    return;
-  SortScatterParams prm = {(uint32_t)n,        (uint32_t)(gx * gy * gz),
-                           (uint32_t)gx,       (uint32_t)gy,
-                           (uint32_t)gz,       grid_spacing,
-                           1.0f / grid_spacing};
-  KernelDispatch k(ctx, "scatter_sorted");
-  k.set_buffer(pos, 0);
-  k.set_buffer(vel, 1);
-  k.set_buffer(mass, 2);
-  k.set_buffer(heat, 3);
-  k.set_buffer(energy, 4);
-  k.set_buffer(rho_field, 5);
-  k.set_buffer(mom_field, 6);
-  k.set_buffer(E_field, 7);
-  k.set_bytes(prm, 8);
-  k.buffer_barrier();
-  k.dispatch_1d(n);
-  k.buffer_barrier();
-}
-
-void manifold_pic_gather_update_particles(
-    ManifoldContext *ctx, ManifoldBuffer *pos_in, ManifoldBuffer *mass,
-    ManifoldBuffer *pos_out, ManifoldBuffer *vel_out, ManifoldBuffer *heat_out,
-    ManifoldBuffer *rho_field, ManifoldBuffer *mom_field,
-    ManifoldBuffer *E_field, ManifoldBuffer *gravity_potential,
-    ManifoldBuffer *dbg_head, ManifoldBuffer *dbg_words, int64_t dbg_capacity,
-    int64_t gx, int64_t gy, int64_t gz, float grid_spacing, float dt,
-    float domain_x, float domain_y, float domain_z, float gamma,
-    float R_specific, float c_v, float rho_min, float p_min,
-    float gravity_enabled) {
-  int64_t n = pos_in->size_bytes / (3 * sizeof(float));
-  if (n == 0)
-    return;
-  PicGatherParams prm = {(uint32_t)n,  (uint32_t)gx,
-                         (uint32_t)gy, (uint32_t)gz,
-                         grid_spacing, 1.0f / grid_spacing,
-                         dt,           domain_x,
-                         domain_y,     domain_z,
-                         gamma,        R_specific,
-                         c_v,          rho_min,
-                         p_min,        gravity_enabled};
-  KernelDispatch k(ctx, "pic_gather_update_particles");
-  k.set_buffer(pos_in, 0);
-  k.set_buffer(mass, 1);
-  k.set_buffer(pos_out, 2);
-  k.set_buffer(vel_out, 3);
-  k.set_buffer(heat_out, 4);
-  k.set_buffer(rho_field, 5);
-  k.set_buffer(mom_field, 6);
-  k.set_buffer(E_field, 7);
-  k.set_buffer(gravity_potential, 8);
-  k.set_bytes(prm, 9);
-  k.set_buffer(dbg_head, 10);
-  k.set_buffer(dbg_words, 11);
-  uint32_t cap_u32 = (uint32_t)dbg_capacity;
-  k.set_bytes(cap_u32, 12);
-  k.dispatch_1d(n);
-}
-
-// ----------------------------------------------------------------------------
-// 3. Quantum Flow & Waves
+// 2. Quantum Flow & Waves
 // ----------------------------------------------------------------------------
 void manifold_project_modes_to_spatial_psi(
     ManifoldContext *ctx, ManifoldBuffer *mode_psi_real,
@@ -559,152 +442,8 @@ void manifold_project_modes_to_spatial_psi(
   k.dispatch_1d(total);
 }
 
-void manifold_pic_gather_pilot_wave(
-    ManifoldContext *ctx, ManifoldBuffer *pos_in, ManifoldBuffer *mass,
-    ManifoldBuffer *pos_out, ManifoldBuffer *vel_out, ManifoldBuffer *psi_re,
-    ManifoldBuffer *psi_im, int64_t num_particles, int64_t gx, int64_t gy,
-    int64_t gz, float grid_spacing, float dt, float domain_x, float domain_y,
-    float domain_z, float hbar_eff, float eps_denom, float mass_min) {
-  if (!runtime_ready(ctx, {pos_in, mass, pos_out, vel_out, psi_re, psi_im}))
-    return;
-  if (num_particles < 0 || uint64_t(num_particles) > UINT32_MAX / 3u ||
-      gx <= 0 || gy <= 0 || gz <= 0 || uint64_t(gx) > UINT32_MAX ||
-      uint64_t(gy) > UINT32_MAX || uint64_t(gz) > UINT32_MAX ||
-      uint64_t(gx) * uint64_t(gy) > UINT32_MAX / uint64_t(gz) ||
-      !std::isfinite(grid_spacing) || grid_spacing <= 0 || !std::isfinite(dt) ||
-      dt < 0 || !std::isfinite(hbar_eff) || hbar_eff <= 0 ||
-      !std::isfinite(eps_denom) || eps_denom < 0 || !std::isfinite(mass_min) ||
-      mass_min <= 0 || !std::isfinite(domain_x) || domain_x <= 0 ||
-      !std::isfinite(domain_y) || domain_y <= 0 || !std::isfinite(domain_z) ||
-      domain_z <= 0) {
-    ctx->fail("invalid pilot dimensions/parameters");
-    return;
-  }
-  const double dx = grid_spacing;
-  if (std::abs(double(domain_x) - double(gx) * dx) > 8e-7 * domain_x ||
-      std::abs(double(domain_y) - double(gy) * dx) > 8e-7 * domain_y ||
-      std::abs(double(domain_z) - double(gz) * dx) > 8e-7 * domain_z) {
-    ctx->fail("pilot domain differs from periodic field extent");
-    return;
-  }
-  uint64_t np = uint64_t(num_particles),
-           cells = uint64_t(gx) * uint64_t(gy) * uint64_t(gz);
-  if (pos_in->size_bytes < np * 12 || mass->size_bytes < np * 4 ||
-      pos_out->size_bytes < np * 12 || vel_out->size_bytes < np * 12 ||
-      psi_re->size_bytes < cells * 4 || psi_im->size_bytes < cells * 4) {
-    ctx->fail("undersized pilot buffer");
-    return;
-  }
-  ManifoldBuffer *inputs[] = {pos_in, mass, psi_re, psi_im};
-  for (auto b : inputs)
-    if (b->mtl_buffer == pos_out->mtl_buffer ||
-        b->mtl_buffer == vel_out->mtl_buffer) {
-      ctx->fail("pilot writable/input alias");
-      return;
-    }
-  if (pos_out->mtl_buffer == vel_out->mtl_buffer) {
-    ctx->fail("pilot writable alias");
-    return;
-  }
-  if (num_particles == 0)
-    return;
-  PilotWaveParams p = {(uint32_t)num_particles,
-                       (uint32_t)gx,
-                       (uint32_t)gy,
-                       (uint32_t)gz,
-                       grid_spacing,
-                       1.0f / grid_spacing,
-                       dt,
-                       domain_x,
-                       domain_y,
-                       domain_z,
-                       hbar_eff,
-                       eps_denom,
-                       mass_min};
-  KernelDispatch k(ctx, "pic_gather_update_particles_pilot_wave");
-  k.set_buffer(pos_in, 0);
-  k.set_buffer(mass, 1);
-  k.set_buffer(pos_out, 2);
-  k.set_buffer(vel_out, 3);
-  k.set_buffer(psi_re, 4);
-  k.set_buffer(psi_im, 5);
-  k.set_bytes(p, 6);
-  k.dispatch_1d(num_particles);
-}
-
 // ----------------------------------------------------------------------------
-// 4. Gas Dynamics (Eulerian RK2)
-// ----------------------------------------------------------------------------
-void manifold_gas_rk2_stage1(ManifoldContext *ctx, ManifoldBuffer *rho0,
-                             ManifoldBuffer *mom0, ManifoldBuffer *e0,
-                             ManifoldBuffer *rho1, ManifoldBuffer *mom1,
-                             ManifoldBuffer *e1, ManifoldBuffer *k1_rho,
-                             ManifoldBuffer *k1_mom, ManifoldBuffer *k1_e,
-                             ManifoldBuffer *dbg_head,
-                             ManifoldBuffer *dbg_words, int64_t dbg_capacity,
-                             int64_t gx, int64_t gy, int64_t gz, float dx,
-                             float dt, float gamma, float c_v, float rho_min,
-                             float p_min, float mu, float k_thermal) {
-  int64_t n = gx * gy * gz;
-  GasGridParams prm = {(uint32_t)n, (uint32_t)gx, (uint32_t)gy, (uint32_t)gz,
-                       dx,          dt,           gamma,        c_v,
-                       rho_min,     p_min,        mu,           k_thermal};
-  KernelDispatch k(ctx, "gas_rk2_stage1");
-  k.set_buffer(rho0, 0);
-  k.set_buffer(mom0, 1);
-  k.set_buffer(e0, 2);
-  k.set_buffer(rho1, 3);
-  k.set_buffer(mom1, 4);
-  k.set_buffer(e1, 5);
-  k.set_buffer(k1_rho, 6);
-  k.set_buffer(k1_mom, 7);
-  k.set_buffer(k1_e, 8);
-  k.set_bytes(prm, 9);
-  k.set_buffer(dbg_head, 10);
-  k.set_buffer(dbg_words, 11);
-  uint32_t cap = (uint32_t)dbg_capacity;
-  k.set_bytes(cap, 12);
-  k.dispatch_1d(n);
-}
-
-void manifold_gas_rk2_stage2(ManifoldContext *ctx, ManifoldBuffer *rho0,
-                             ManifoldBuffer *mom0, ManifoldBuffer *e0,
-                             ManifoldBuffer *rho1, ManifoldBuffer *mom1,
-                             ManifoldBuffer *e1, ManifoldBuffer *k1_rho,
-                             ManifoldBuffer *k1_mom, ManifoldBuffer *k1_e,
-                             ManifoldBuffer *rho_out, ManifoldBuffer *mom_out,
-                             ManifoldBuffer *e_out, ManifoldBuffer *dbg_head,
-                             ManifoldBuffer *dbg_words, int64_t dbg_capacity,
-                             int64_t gx, int64_t gy, int64_t gz, float dx,
-                             float dt, float gamma, float c_v, float rho_min,
-                             float p_min, float mu, float k_thermal) {
-  int64_t n = gx * gy * gz;
-  GasGridParams prm = {(uint32_t)n, (uint32_t)gx, (uint32_t)gy, (uint32_t)gz,
-                       dx,          dt,           gamma,        c_v,
-                       rho_min,     p_min,        mu,           k_thermal};
-  KernelDispatch k(ctx, "gas_rk2_stage2");
-  k.set_buffer(rho0, 0);
-  k.set_buffer(mom0, 1);
-  k.set_buffer(e0, 2);
-  k.set_buffer(rho1, 3);
-  k.set_buffer(mom1, 4);
-  k.set_buffer(e1, 5);
-  k.set_buffer(k1_rho, 6);
-  k.set_buffer(k1_mom, 7);
-  k.set_buffer(k1_e, 8);
-  k.set_buffer(rho_out, 9);
-  k.set_buffer(mom_out, 10);
-  k.set_buffer(e_out, 11);
-  k.set_bytes(prm, 12);
-  k.set_buffer(dbg_head, 13);
-  k.set_buffer(dbg_words, 14);
-  uint32_t cap = (uint32_t)dbg_capacity;
-  k.set_bytes(cap, 15);
-  k.dispatch_1d(n);
-}
-
-// ----------------------------------------------------------------------------
-// 5. Spatial Hash Grid Collisions
+// 3. Spatial Hash Grid Collisions
 // ----------------------------------------------------------------------------
 void manifold_spatial_hash_assign(ManifoldContext *ctx, ManifoldBuffer *pos,
                                   ManifoldBuffer *cell_idx,

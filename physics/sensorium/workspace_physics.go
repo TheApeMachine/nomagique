@@ -179,16 +179,21 @@ func (fluid *workspace) stabilityLimit() (float64, error) {
 		}
 
 		sound := math.Sqrt(d.Gamma * (d.Gamma - 1) * float64(e[c]) / r)
-		rate := 0.0
+		rate, maxAxis := 0.0, 0.0
 
 		for a := range 3 {
-			rate += (math.Abs(float64(mom[3*c+a])/r) + sound) / dx
+			axisSpeed := math.Abs(float64(mom[3*c+a])) / r
+			maxAxis = math.Max(maxAxis, axisSpeed)
+			rate += (axisSpeed + sound) / dx
 		}
 
 		hyp = math.Max(hyp, rate)
-		// These use the same conservative coefficient family as the shared RHS.
-		visc = math.Max(visc, 24*d.Mu/(r*dx*dx))
-		thermal = math.Max(thermal, 12*d.KThermal/(r*d.CV*dx*dx))
+		// Match the cell-Reynolds/Peclet transport limiter in shared mf_hydro_rhs.
+		muCap := r * (maxAxis + sound) * dx
+		muEff := math.Min(d.Mu, muCap)
+		kEff := math.Min(d.KThermal, muCap*d.CV)
+		visc = math.Max(visc, 24*muEff/(r*dx*dx))
+		thermal = math.Max(thermal, 12*kEff/(r*d.CV*dx*dx))
 	}
 
 	speed := 0.0
@@ -573,11 +578,18 @@ func (fluid *workspace) gravityKick(dt float32) error {
 // SetPhysicsControls changes only explicit policy/model constants. It is not a
 // backend selection or a CPU fallback. Control changes happen under the owner lock.
 func (manifold *Manifold) SetPhysicsControls(p PhysicsControls) error {
-	if err := p.validate(); err != nil {
+	if manifold == nil {
 		return errnie.Error(errnie.Err(
 			errnie.Validation,
 			"[sensorium:workspace_physics:SetPhysicsControls] nil manifold",
 			nil,
+		))
+	}
+	if err := p.validate(); err != nil {
+		return errnie.Error(errnie.Err(
+			errnie.Validation,
+			"[sensorium:workspace_physics:SetPhysicsControls] invalid physics controls",
+			err,
 		))
 	}
 

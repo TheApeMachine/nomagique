@@ -941,7 +941,7 @@ func (m *ClusterManifold) depositAndStability(ctx context.Context, bookResidual 
 	return bounds[0], beforeEnergies, nil
 }
 
-func (m *ClusterManifold) solvePoisson(ctx context.Context, dt float32) (fieldEnergy float64, err error) {
+func (m *ClusterManifold) solvePoisson(ctx context.Context, dt float32, checkDisplacement bool) (fieldEnergy float64, err error) {
 	nr := len(m.ranks)
 	slabSpectra := make([][]float32, nr)
 	err = m.forEachRank(ctx, func(r int, rc rankClient) error {
@@ -1013,6 +1013,7 @@ func (m *ClusterManifold) solvePoisson(ctx context.Context, dt float32) (fieldEn
 	}
 
 	fe := make([]float64, nr)
+	accels := make([]float64, nr)
 	err = m.forEachRank(ctx, func(r int, rc rankClient) error {
 		fut, rel := rc.worker.PoissonGradStats(ctx, func(p proto.Worker_poissonGradStats_Params) error {
 			p.SetDt(dt)
@@ -1029,13 +1030,24 @@ func (m *ClusterManifold) solvePoisson(ctx context.Context, dt float32) (fieldEn
 		}
 		gs, _ := res.Gravity()
 		fe[r] = gs.FieldEnergy()
+		accels[r] = gs.MaxAccel()
 		return nil
 	})
 	if err != nil {
 		return 0, err
 	}
-	for _, e := range fe {
-		fieldEnergy += e
+	maxAccel := 0.0
+	for r := range nr {
+		fieldEnergy += fe[r]
+		maxAccel = math.Max(maxAccel, accels[r])
+	}
+	if checkDisplacement && 0.5*maxAccel*float64(2*dt)*float64(2*dt) > m.controls.ParticleCells*m.spacing {
+		return 0, &sensorium.CoupledStepError{
+			Operator: "gravity displacement",
+			Index:    -1,
+			Retry:    true,
+			Detail:   "gravity kick exceeds cell displacement criterion",
+		}
 	}
 	return fieldEnergy, nil
 }
@@ -1309,7 +1321,7 @@ func (m *ClusterManifold) distributedRemap(ctx context.Context, dt float32, fiel
 		if _, err := m.exchangeHaloAll(ctx, proto.HaloKind_depositBothGhosts); err != nil {
 			return err
 		}
-		newU, err = m.solvePoisson(ctx, dt)
+		newU, err = m.solvePoisson(ctx, dt, false)
 		if err != nil {
 			return err
 		}
@@ -1544,7 +1556,7 @@ func (m *ClusterManifold) attemptSubstep(ctx context.Context, dt float32, before
 	globalKickDelta := 0.0
 	if m.controls.GravityG > 0 {
 		var err error
-		fieldBefore, err = m.solvePoisson(ctx, dt)
+		fieldBefore, err = m.solvePoisson(ctx, 0.5*dt, true)
 		if err != nil {
 			return 0, nil, err
 		}
@@ -1613,7 +1625,7 @@ func (m *ClusterManifold) attemptSubstep(ctx context.Context, dt float32, before
 
 	if m.controls.GravityG > 0 {
 		var err error
-		fieldAfter, err = m.solvePoisson(ctx, dt)
+		fieldAfter, err = m.solvePoisson(ctx, 0.5*dt, true)
 		if err != nil {
 			return 0, nil, err
 		}

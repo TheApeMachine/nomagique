@@ -173,6 +173,14 @@ func TestClusterManifoldParity(t *testing.T) {
 			So(math.Abs(float64(mC-mR)), ShouldBeLessThan, 2e-4)
 			So(math.Abs(float64(epC-epR)), ShouldBeLessThan, 1e-4)
 			So(math.Abs(float64(wC-wR)), ShouldBeLessThan, 1e-4)
+			for i := range cells {
+				for a := range 4 {
+					So(math.Abs(float64(mrC[4*i+a]-mrR[4*i+a])), ShouldBeLessThan, 2e-4)
+				}
+				So(math.Abs(float64(eC[i]-eR[i])), ShouldBeLessThan, 2e-4)
+				So(math.Abs(float64(wrC[i]-wrR[i])), ShouldBeLessThan, 2e-4)
+				So(math.Abs(float64(wiC[i]-wiR[i])), ShouldBeLessThan, 2e-4)
+			}
 
 			omC, reC, imC, lwC := cm.SpectralModes()
 			omR, reR, imR, lwR := ref.SpectralModes()
@@ -243,6 +251,75 @@ func TestClusterManifoldParity(t *testing.T) {
 			So(math.Abs(rC.Health.Sources.GravityBalanceResidual), ShouldBeLessThan, 1e-5)
 			So(math.Abs(rC.Health.Gas.Total-rR.Health.Gas.Total), ShouldBeLessThan, 1e-4)
 			So(math.Abs(rC.Health.Sources.ParticleBalanceResidual), ShouldBeLessThan, 1e-10)
+
+			Convey("3b. Boundary-crossing particles under gravity remap conserve energy and match single-GPU Manifold", func() {
+				dx := float32(1.0 / 8.0)
+				boundary := &sensorium.State{
+					N:          4,
+					Bytes:      []int64{1, 2, 3, 4},
+					Seqs:       []int64{0, 1, 2, 3},
+					TokenIDs:   []int64{1, 2, 3, 4},
+					ContentIDs: []int64{901, 902, 903, 904},
+					Phase:      []float32{0.1, 0.2, -0.1, -0.2},
+					Omega:      []float32{-0.8, 0.8, -0.4, 0.4},
+					Energy:     []float32{0.25, 0.25, 0.3, 0.3},
+					Mass:       []float32{1.0, 1.0, 1.2, 1.2},
+					Heat:       []float32{0.8, 0.8, 1.0, 1.0},
+					Amp:        []float32{0.5, 0.5, float32(math.Sqrt(0.3)), float32(math.Sqrt(0.3))},
+					// Split on uneven 2-rank grid (NX=8, w=(1,2)): boundary at X=3 (3*dx) and periodic wrap X=8 (8*dx -> 0).
+					Pos: []float32{
+						3*dx - 0.004, 0.5, 0.5,
+						3*dx + 0.004, 0.5, 0.5,
+						8*dx - 0.004, 0.5, 0.5,
+						0.004, 0.5, 0.5,
+					},
+					Vel: []float32{
+						0.9, 0, 0,
+						-0.9, 0, 0,
+						0.9, 0, 0,
+						-0.9, 0, 0,
+					},
+					Clamped: []bool{false, false, false, false},
+					Dark:    []bool{false, false, false, false},
+				}
+
+				addrsB := startNodes(1.0, 2.0)
+				cmB := &ClusterManifold{}
+				So(cmB.Open(ClusterConfig{Endpoints: addrsB, GridX: 8, GridY: 8, GridZ: 8, Timeout: 30 * time.Second}), ShouldBeNil)
+				Reset(func() { _ = cmB.Close() })
+				refB := sensorium.NewManifold(8, 8, 8)
+				So(refB, ShouldNotBeNil)
+				Reset(func() { _ = refB.Close() })
+
+				So(cmB.SetPhysicsControls(ctrl), ShouldBeNil)
+				So(refB.SetPhysicsControls(ctrl), ShouldBeNil)
+
+				stC, err := cmB.Step(cloneState(boundary))
+				So(err, ShouldBeNil)
+				stR, err := refB.Step(cloneState(boundary))
+				So(err, ShouldBeNil)
+
+				rBC := cmB.Reading()
+				rBR := refB.Reading()
+				So(math.Abs(rBC.Health.Sources.GravityFieldEnergy-rBR.Health.Sources.GravityFieldEnergy), ShouldBeLessThan, 1e-4)
+				So(math.Abs(rBC.Health.Sources.GravityRemapWork-rBR.Health.Sources.GravityRemapWork), ShouldBeLessThan, 1e-5)
+				So(math.Abs(rBC.Health.Sources.GravityRemapResidual-rBR.Health.Sources.GravityRemapResidual), ShouldBeLessThan, 1e-5)
+				So(math.Abs(rBC.Health.Sources.GravityBalanceResidual), ShouldBeLessThan, 1e-5)
+				So(math.Abs(rBC.Health.Gas.Total-rBR.Health.Gas.Total), ShouldBeLessThan, 1e-4)
+				So(math.Abs(rBC.Health.Sources.ParticleBalanceResidual), ShouldBeLessThan, 1e-10)
+				So(stC.N, ShouldEqual, stR.N)
+				cIdx := byContentID(stC)
+				rIdx := byContentID(stR)
+				for _, id := range stR.ContentIDs {
+					ci := cIdx[id]
+					ri := rIdx[id]
+					So(math.Abs(float64(stC.Heat[ci]-stR.Heat[ri])), ShouldBeLessThan, 1e-4)
+					for a := range 3 {
+						So(math.Abs(float64(stC.Pos[3*ci+a]-stR.Pos[3*ri+a])), ShouldBeLessThan, 1e-4)
+						So(math.Abs(float64(stC.Vel[3*ci+a]-stR.Vel[3*ri+a])), ShouldBeLessThan, 1e-4)
+					}
+				}
+			})
 		})
 
 		Convey("4. Hertz contacts across X-slab boundaries match single-GPU Manifold", func() {

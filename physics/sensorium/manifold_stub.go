@@ -59,58 +59,12 @@ func (engine *Engine) ClearField(field *Buffer) {
 	errnie.Error(errnie.Err(errnie.Internal, "sensorium: ClearField requires an initialized Darwin Metal engine", nil))
 }
 
-func (engine *Engine) ReduceEnergyStats(values, outStats *Buffer) {
-	errnie.Error(errnie.Err(errnie.Internal, "sensorium: ReduceEnergyStats requires an initialized Darwin Metal engine", nil))
-}
-
-func (engine *Engine) ScatterSorted(
-	pos, vel, mass, heat, energy *Buffer,
-	rhoField, momField, eField *Buffer,
-	numParticles int,
-) {
-	errnie.Error(errnie.Err(errnie.Internal, "sensorium: ScatterSorted requires an initialized Darwin Metal engine", nil))
-}
-
-func (engine *Engine) PICGatherUpdate(
-	posIn, mass, posOut, velOut, heatOut *Buffer,
-	rhoField, momField, eField, gravityPot *Buffer,
-	dbgHead, dbgWords *Buffer, dbgCapacity int,
-	dt, gamma, rSpecific, cv, rhoMin, pMin, gravityEnabled float32,
-) {
-	errnie.Error(errnie.Err(errnie.Internal, "sensorium: PICGatherUpdate requires an initialized Darwin Metal engine", nil))
-}
-
 func (engine *Engine) ProjectModesToSpatial(
 	modePsiReal, modePsiImag, modeAnchorIdx, modeAnchorWeight, particlePos *Buffer,
 	psiReField, psiImField *Buffer,
 	anchorsPerMode int, sigma float32,
 ) {
 	errnie.Error(errnie.Err(errnie.Internal, "sensorium: ProjectModesToSpatial requires an initialized Darwin Metal engine", nil))
-}
-
-func (engine *Engine) PilotWaveGather(
-	posIn, mass, posOut, velOut, psiRe, psiIm *Buffer,
-	numParticles int, dt float32,
-	hbarEff, epsDenom, massMin float32,
-) {
-	errnie.Error(errnie.Err(errnie.Internal, "sensorium: PilotWaveGather requires an initialized Darwin Metal engine", nil))
-}
-
-func (engine *Engine) GasRK2Stage1(
-	rho0, mom0, e0, rho1, mom1, e1, k1Rho, k1Mom, k1E *Buffer,
-	dbgHead, dbgWords *Buffer, dbgCapacity int,
-	dt, gamma, cv, rhoMin, pMin, mu, kThermal float32,
-) {
-	errnie.Error(errnie.Err(errnie.Internal, "sensorium: GasRK2Stage1 requires an initialized Darwin Metal engine", nil))
-}
-
-func (engine *Engine) GasRK2Stage2(
-	rho0, mom0, e0, rho1, mom1, e1, k1Rho, k1Mom, k1E *Buffer,
-	rhoOut, momOut, eOut *Buffer,
-	dbgHead, dbgWords *Buffer, dbgCapacity int,
-	dt, gamma, cv, rhoMin, pMin, mu, kThermal float32,
-) {
-	errnie.Error(errnie.Err(errnie.Internal, "sensorium: GasRK2Stage2 requires an initialized Darwin Metal engine", nil))
 }
 
 func (engine *Engine) CoherenceGPEStep(
@@ -140,22 +94,6 @@ func (engine *Engine) CoherenceGPEStepWithLedger(
 	metabolicRate, gateWidthMin, gateWidthMax, offenderWeightFloor, spatialSigma float32,
 ) {
 	errnie.Error(errnie.Err(errnie.Internal, "sensorium: CoherenceGPEStepWithLedger requires an initialized Darwin Metal engine", nil))
-}
-
-func (engine *Engine) ScatterComputeCellIdx(pos, cellIdx *Buffer) {
-	errnie.Error(errnie.Err(errnie.Internal, "sensorium: ScatterComputeCellIdx requires an initialized Darwin Metal engine", nil))
-}
-
-func (engine *Engine) ScatterCountCells(cellIdx, cellCounts *Buffer) {
-	errnie.Error(errnie.Err(errnie.Internal, "sensorium: ScatterCountCells requires an initialized Darwin Metal engine", nil))
-}
-
-func (engine *Engine) ScatterReorderParticles(
-	posIn, velIn, massIn, heatIn, energyIn *Buffer,
-	cellIdx, cellStarts, cellOffsets *Buffer,
-	posOut, velOut, massOut, heatOut, energyOut, originalIdx *Buffer,
-) {
-	errnie.Error(errnie.Err(errnie.Internal, "sensorium: ScatterReorderParticles requires an initialized Darwin Metal engine", nil))
 }
 
 func (engine *Engine) CoherenceAccumulateForces(

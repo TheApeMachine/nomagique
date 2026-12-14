@@ -102,6 +102,50 @@ func (s *slabSnapshot) copyBools(dst *[]bool, src []bool) {
 	copy(*dst, src)
 }
 
+func (s *slabSnapshot) copyFrom(src *slabSnapshot) {
+	s.particles = src.particles
+	s.waveReady = src.waveReady
+	s.rngSeed = src.rngSeed
+	s.health = src.health
+	s.physicalTime = src.physicalTime
+	s.lastPhaseRate = src.lastPhaseRate
+	s.stability = src.stability
+	s.copyFloats(&s.previousPotential, src.previousPotential)
+
+	s.copyInt64s(&s.bytesCol, src.bytesCol)
+	s.copyInt64s(&s.seqs, src.seqs)
+	s.copyInt64s(&s.tokenIDs, src.tokenIDs)
+	s.copyInt64s(&s.contentIDs, src.contentIDs)
+	s.copyBools(&s.clamped, src.clamped)
+	s.copyBools(&s.dark, src.dark)
+
+	s.copyWords(&s.hydro, src.hydro)
+	s.copyWords(&s.gravity, src.gravity)
+	s.copyWords(&s.psiRe, src.psiRe)
+	s.copyWords(&s.psiIm, src.psiIm)
+	s.copyWords(&s.psiStartRe, src.psiStartRe)
+	s.copyWords(&s.psiStartIm, src.psiStartIm)
+	s.copyWords(&s.psiModeReal, src.psiModeReal)
+	s.copyWords(&s.psiModeImag, src.psiModeImag)
+	for head := range spectralHeads {
+		s.copyWords(&s.psiRealHeads[head], src.psiRealHeads[head])
+		s.copyWords(&s.psiImagHeads[head], src.psiImagHeads[head])
+	}
+
+	s.copyWords(&s.pos, src.pos)
+	s.copyWords(&s.vel, src.vel)
+	s.copyWords(&s.mass, src.mass)
+	s.copyWords(&s.coherencePosition, src.coherencePosition)
+	s.copyWords(&s.pilotPrevious, src.pilotPrevious)
+	s.copyWords(&s.heat, src.heat)
+	s.copyWords(&s.materialEnergy, src.materialEnergy)
+	s.copyWords(&s.oscEnergy, src.oscEnergy)
+	s.copyWords(&s.phase, src.phase)
+	s.copyWords(&s.omega, src.omega)
+	s.copyWords(&s.amp, src.amp)
+	s.copyWords(&s.phasePrior, src.phasePrior)
+}
+
 func (s *slabSnapshot) capture(slab *Slab) {
 	slab.engine.Synchronize()
 
@@ -245,8 +289,7 @@ func (c *slabCheckpoint) captureSlot(slab *Slab, slot int) {
 		slot = 1
 	}
 	if slot == 1 && c.slotGen[0] == c.generation {
-		// Copy slot 0 state lazily by capturing directly only if needed, or copy via slot 0.
-		c.slots[1].capture(slab)
+		c.slots[1].copyFrom(&c.slots[0])
 		c.slotGen[1] = c.generation
 		return
 	}

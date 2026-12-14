@@ -204,8 +204,9 @@ func TestWaveStep(t *testing.T) {
 			}
 		}
 
+		var bank spectralHeadBank
 		expected := math.Exp(
-			-2 * fluid.rates.energyDecay * fluid.rates.deltaT * float64(steps),
+			-2 * bank.energyDecay(0, fluid.rates.energyDecay) * fluid.rates.deltaT * float64(steps),
 		)
 
 		Convey("The unitary kinetic evolution preserves the norm lost only to configured damping", func() {

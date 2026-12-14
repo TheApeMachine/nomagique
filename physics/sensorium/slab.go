@@ -672,6 +672,35 @@ func (s *Slab) mapLocalPos(globalSrc, localDst []float32, n int) {
 	}
 }
 
+func (s *Slab) mapLocalPosAllowGhost(globalSrc, localDst []float32, n int) {
+	dx := float32(s.domain.GridSpacing())
+	lx := float32(s.cfg.GlobalX) * dx
+	ly := float32(s.cfg.GlobalY) * dx
+	lz := float32(s.cfg.GlobalZ) * dx
+	haloShift := float32(s.cfg.Halo) * dx
+	nxLoc := float32(s.cfg.NXLocal()) * dx
+	xMid := (float32(s.cfg.XBegin) + 0.5*float32(s.cfg.NXLocal())) * dx
+	localMid := haloShift + 0.5*nxLoc
+	maxPad := float32(s.cfg.NXPad()) * dx
+	for i := range n {
+		var xLoc float32
+		if s.cfg.Halo == 0 {
+			xLoc = s.wrapFloat32(globalSrc[3*i], lx)
+		} else {
+			dMid := s.wrapFloat32(globalSrc[3*i]-xMid+0.5*lx, lx) - 0.5*lx
+			xLoc = localMid + dMid
+			if xLoc < 0 {
+				xLoc = 0
+			} else if xLoc >= maxPad {
+				xLoc = math.Nextafter32(maxPad, 0)
+			}
+		}
+		localDst[3*i+0] = xLoc
+		localDst[3*i+1] = s.wrapFloat32(globalSrc[3*i+1], ly)
+		localDst[3*i+2] = s.wrapFloat32(globalSrc[3*i+2], lz)
+	}
+}
+
 func (s *Slab) mapGlobalPos(localSrc, globalDst []float32, n int) {
 	dx := float32(s.domain.GridSpacing())
 	lx := float32(s.cfg.GlobalX) * dx
@@ -1064,9 +1093,10 @@ func (s *Slab) DepositRightGhost() []float32 {
 	}
 	s.engine.Synchronize()
 	stride := s.cfg.PlaneFloats() * 6
-	planeX := s.cfg.Halo + s.cfg.NXLocal()
-	out := make([]float32, stride)
-	copy(out, s.hydro.Float32Slice()[planeX*stride:(planeX+1)*stride])
+	startX := s.cfg.Halo + s.cfg.NXLocal()
+	total := s.cfg.Halo * stride
+	out := make([]float32, total)
+	copy(out, s.hydro.Float32Slice()[startX*stride:startX*stride+total])
 	return out
 }
 
@@ -1076,38 +1106,57 @@ func (s *Slab) DepositLeftGhost() []float32 {
 	}
 	s.engine.Synchronize()
 	stride := s.cfg.PlaneFloats() * 6
-	planeX := s.cfg.Halo - 1
-	out := make([]float32, stride)
-	copy(out, s.hydro.Float32Slice()[planeX*stride:(planeX+1)*stride])
+	total := s.cfg.Halo * stride
+	out := make([]float32, total)
+	copy(out, s.hydro.Float32Slice()[:total])
 	return out
 }
 
-func (s *Slab) AddLeftDepositGhost(plane []float32) {
+func (s *Slab) AddLeftDepositGhost(planes []float32) {
 	if s.cfg.Halo == 0 {
 		return
 	}
 	s.engine.Synchronize()
 	stride := s.cfg.PlaneFloats() * 6
 	u := s.hydro.Float32Slice()
-	if len(plane) == stride {
-		dst := s.cfg.Halo * stride
+	nPlanes := len(planes) / stride
+	if len(planes)%stride != 0 || nPlanes == 0 {
+		return
+	}
+	for p := range nPlanes {
+		dstX := s.cfg.Halo + p
+		if dstX < s.cfg.Halo || dstX >= s.cfg.Halo+s.cfg.NXLocal() {
+			continue
+		}
+		src := planes[p*stride : (p+1)*stride]
+		dst := dstX * stride
 		for i := range stride {
-			u[dst+i] += plane[i]
+			u[dst+i] += src[i]
 		}
 	}
 }
 
-func (s *Slab) AddRightDepositGhost(plane []float32) {
+func (s *Slab) AddRightDepositGhost(planes []float32) {
 	if s.cfg.Halo == 0 {
 		return
 	}
 	s.engine.Synchronize()
 	stride := s.cfg.PlaneFloats() * 6
 	u := s.hydro.Float32Slice()
-	if len(plane) == stride {
-		dst := (s.cfg.Halo + s.cfg.NXLocal() - 1) * stride
+	nPlanes := len(planes) / stride
+	if len(planes)%stride != 0 || nPlanes == 0 {
+		return
+	}
+	baseX := s.cfg.Halo + s.cfg.NXLocal() - nPlanes
+	for p := range nPlanes {
+		dstX := baseX + p
+		if dstX < s.cfg.Halo || dstX >= s.cfg.Halo+s.cfg.NXLocal() {
+			continue
+		}
+		src := planes[p*stride : (p+1)*stride]
+		dst := dstX * stride
 		for i := range stride {
-			u[dst+i] += plane[i]
+			u[dst+i] += src[i]
 		}
 	}
 }
@@ -1285,13 +1334,18 @@ func (s *Slab) LocalStability() (StabilitySummary, error) {
 			continue
 		}
 		sound := math.Sqrt(d.Gamma * (d.Gamma - 1) * float64(e[c]) / r)
-		rate := 0.0
+		rate, maxAxis := 0.0, 0.0
 		for a := range 3 {
-			rate += (math.Abs(float64(mom[3*c+a])/r) + sound) / dx
+			axisSpeed := math.Abs(float64(mom[3*c+a])) / r
+			maxAxis = math.Max(maxAxis, axisSpeed)
+			rate += (axisSpeed + sound) / dx
 		}
 		out.HyperbolicRate = math.Max(out.HyperbolicRate, rate)
-		out.ViscousRate = math.Max(out.ViscousRate, 24*d.Mu/(r*dx*dx))
-		out.ThermalRate = math.Max(out.ThermalRate, 12*d.KThermal/(r*d.CV*dx*dx))
+		muCap := r * (maxAxis + sound) * dx
+		muEff := math.Min(d.Mu, muCap)
+		kEff := math.Min(d.KThermal, muCap*d.CV)
+		out.ViscousRate = math.Max(out.ViscousRate, 24*muEff/(r*dx*dx))
+		out.ThermalRate = math.Max(out.ThermalRate, 12*kEff/(r*d.CV*dx*dx))
 	}
 
 	if s.particles > 0 {
@@ -1509,7 +1563,7 @@ func (s *Slab) PrepareRemapGravityDeposit() error {
 	copy(s.poisson.fluxBase.UInt32Slice(), s.hydro.UInt32Slice())
 	if s.particles > 0 {
 		s.allocateLocalPos(s.particles)
-		s.mapLocalPos(s.posOut.Float32Slice()[:3*s.particles], s.posLocal.Float32Slice()[:3*s.particles], s.particles)
+		s.mapLocalPosAllowGhost(s.posOut.Float32Slice()[:3*s.particles], s.posLocal.Float32Slice()[:3*s.particles], s.particles)
 		if err := s.engine.DepositMaterial(
 			s.posLocal, s.vel, s.mass, s.heat, s.materialEnergy,
 			s.hydro, s.particleStatus, s.particles, s.paddedHydroParams(1),
@@ -2080,6 +2134,11 @@ func (s *Slab) MeasureHealthAndObserve() (SlabHealthSummary, error) {
 					out.Vorticity2Sum += vort * vort
 					out.VorticityMax = math.Max(out.VorticityMax, vort)
 					div := grad[0][0] + grad[1][1] + grad[2][2]
+					maxAxis := 0.0
+					for a := range 3 {
+						maxAxis = math.Max(maxAxis, math.Abs(float64(mom[3*j+a]))/r)
+					}
+					muEff := math.Min(d.Mu, r*(maxAxis+sound)*dx)
 					var strain2, power float64
 					for a := range 3 {
 						out.GasMomentum[a] += float64(mom[3*j+a]) * vol
@@ -2090,7 +2149,7 @@ func (s *Slab) MeasureHealthAndObserve() (SlabHealthSummary, error) {
 							if a == b {
 								dev -= div / 3
 							}
-							power += 2 * d.Mu * dev * dev
+							power += 2 * muEff * dev * dev
 						}
 					}
 					out.Strain2Sum += strain2

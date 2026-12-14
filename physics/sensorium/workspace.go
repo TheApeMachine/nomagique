@@ -15,17 +15,6 @@ const (
 	gridViscosity = 1e-4
 	airPrandtl    = 0.71
 	dtMax         = 0.015
-
-	// dbgWordsPerEvent mirrors DBG_WORDS_PER_EVENT in manifold.metal: each
-	// event is {tag, gid, a, b, c, d}. The two must agree or the host decodes
-	// garbage.
-	dbgWordsPerEvent = 6
-
-	// dbgCapacity is how many kernel events one step may record. A step that
-	// goes bad tends to go bad in many cells at once, so the buffer holds a
-	// batch rather than a single event; the kernel drops the overflow and the
-	// host reports how many were lost.
-	dbgCapacity = 256
 )
 
 type workspaceGrid struct {
@@ -140,7 +129,7 @@ type workspace struct {
 	contentIDs                        []int64
 
 	coherencePosition, reciprocalForce, reciprocalAmplitude, reciprocalStatus *Buffer
-	reciprocalOldRe, reciprocalOldIm, reciprocalPotential                     *Buffer
+	reciprocalPotential                                                       *Buffer
 
 	engine                                                                                         *Engine
 	domain                                                                                         workspaceGrid
@@ -161,20 +150,14 @@ type workspace struct {
 	phasePrior, phaseLedger                                                                        *Buffer
 	gravityFluxBase, gravityPrior, gravityKickWork, materialEnergy, materialEnergyOut, remapReport *Buffer
 	hydro, hydroOut, hydroWork1, hydroWork2, hydroStatus, hydroDiagnostics                         *Buffer
-	acceleration, poissonState, poissonScratch                                                     *Buffer
-	pilotPrevious, pilotReport, contactReport, particleStatus, waveLedger                          *Buffer
+	acceleration, poissonState                                                                     *Buffer
+	pilotPrevious, pilotReport, contactReport, particleStatus                                      *Buffer
 
-	rho, mom, energy                    *Buffer
-	rho1, mom1, energy1                 *Buffer
-	rho2, mom2, energy2                 *Buffer
-	k1Rho, k1Mom, k1Energy              *Buffer
-	gravity                             *Buffer
-	cellCounts, cellStarts, cellOffsets *Buffer
-	psiRe, psiIm                        *Buffer
-	dbgHead, dbgWords                   *Buffer
+	rho, mom, energy *Buffer
+	gravity          *Buffer
+	psiRe, psiIm     *Buffer
 
 	omegaLattice, gateWidth  *Buffer
-	accums                   *Buffer
 	numCarriers              *Buffer
 	anchorIdx, anchorWeight  *Buffer
 	binStarts, binnedIdx     *Buffer
@@ -183,15 +166,11 @@ type workspace struct {
 	psiImagHeads             []*Buffer
 	psiModeReal, psiModeImag *Buffer
 	kineticReal, kineticImag *Buffer
-	headPhase, headHeat      *Buffer
 	couplingAmp              *Buffer
 
-	pos, vel, mass, heat, oscEnergy      *Buffer
-	phase, omega, amp                    *Buffer
-	posOut, velOut, heatOut              *Buffer
-	cellIdx, originalIdx                 *Buffer
-	sortedPos, sortedVel                 *Buffer
-	sortedMass, sortedHeat, sortedEnergy *Buffer
+	pos, vel, mass, heat, oscEnergy *Buffer
+	phase, omega, amp               *Buffer
+	posOut, velOut, heatOut         *Buffer
 }
 
 type stepRates struct {
@@ -261,15 +240,6 @@ func (fluid *workspace) allocateGrid() {
 	fluid.rho = fluid.gpu(cells * 4)
 	fluid.mom = fluid.gpu(cells * 3 * 4)
 	fluid.energy = fluid.gpu(cells * 4)
-	fluid.rho1 = fluid.gpu(cells * 4)
-	fluid.mom1 = fluid.gpu(cells * 3 * 4)
-	fluid.energy1 = fluid.gpu(cells * 4)
-	fluid.rho2 = fluid.gpu(cells * 4)
-	fluid.mom2 = fluid.gpu(cells * 3 * 4)
-	fluid.energy2 = fluid.gpu(cells * 4)
-	fluid.k1Rho = fluid.gpu(cells * 4)
-	fluid.k1Mom = fluid.gpu(cells * 3 * 4)
-	fluid.k1Energy = fluid.gpu(cells * 4)
 	fluid.gravity = fluid.gpu(cells * 4)
 	fluid.hydro = fluid.gpu(cells * 24)
 	fluid.hydroOut = fluid.gpu(cells * 24)
@@ -279,28 +249,18 @@ func (fluid *workspace) allocateGrid() {
 	fluid.hydroDiagnostics = fluid.gpu(cells * 32)
 	fluid.acceleration = fluid.gpu(cells * 12)
 	fluid.poissonState = fluid.gpu(cells * 8)
-	// Per-line Bluestein scratch is provisioned by the native Poisson host.
-	fluid.waveLedger = fluid.gpu(modes * 6 * 4)
-	fluid.reciprocalOldRe = fluid.gpu(modes * 4)
-	fluid.reciprocalOldIm = fluid.gpu(modes * 4)
 	fluid.reciprocalPotential = fluid.gpu(modes * 4)
 	fluid.remapReport = fluid.gpu(48)
 	fluid.gravityFluxBase = fluid.gpu(cells * 24)
 	fluid.gravityPrior = fluid.gpu(cells * 4)
 	fluid.gravityKickWork = fluid.gpu(cells * 4)
 	fluid.previousPotential = make([]float32, int(modes)*spectralHeads)
-	fluid.cellCounts = fluid.gpu(cells * 4)
-	fluid.cellStarts = fluid.gpu((cells + 1) * 4)
-	fluid.cellOffsets = fluid.gpu(cells * 4)
 	fluid.psiStartRe = fluid.gpu(cells * 4)
 	fluid.psiStartIm = fluid.gpu(cells * 4)
 	fluid.psiRe = fluid.gpu(cells * 4)
 	fluid.psiIm = fluid.gpu(cells * 4)
-	fluid.dbgHead = fluid.gpu(4)
-	fluid.dbgWords = fluid.gpu(dbgCapacity * dbgWordsPerEvent * 4)
 	fluid.omegaLattice = fluid.gpu(modes * 4)
 	fluid.gateWidth = fluid.gpu(modes * 4)
-	fluid.accums = fluid.gpu(modes * 8 * 4)
 	fluid.numCarriers = fluid.gpu(4)
 	fluid.anchorIdx = fluid.gpu(modes * uint64(modeAnchors) * 4)
 	fluid.anchorWeight = fluid.gpu(modes * uint64(modeAnchors) * 4)
@@ -442,7 +402,7 @@ func (fluid *workspace) storeState(state *State) {
 
 func (fluid *workspace) packFields(momRho, energy, waveReal, waveImag []float32) fieldScale {
 	fluid.engine.Synchronize()
-	cells := fluid.domain.CellCount()
+	gx, gy, gz := fluid.domain.GridX, fluid.domain.GridY, fluid.domain.GridZ
 	rho := fluid.rho.Float32Slice()
 	mom := fluid.mom.Float32Slice()
 	internal := fluid.energy.Float32Slice()
@@ -450,22 +410,30 @@ func (fluid *workspace) packFields(momRho, energy, waveReal, waveImag []float32)
 	psiIm := fluid.psiIm.Float32Slice()
 	var scale fieldScale
 
-	for cell := range cells {
-		mx := mom[cell*3+0]
-		my := mom[cell*3+1]
-		mz := mom[cell*3+2]
-		density := rho[cell]
-		momRho[cell*4+0] = mx
-		momRho[cell*4+1] = my
-		momRho[cell*4+2] = mz
-		momRho[cell*4+3] = density
-		energy[cell] = internal[cell]
-		waveReal[cell] = psiRe[cell]
-		waveImag[cell] = psiIm[cell]
-		scale.momentum = maxAbs32(scale.momentum, mx, my, mz)
-		scale.density = maxAbs32(scale.density, density)
-		scale.energy = maxAbs32(scale.energy, internal[cell])
-		scale.wave = maxAbs32(scale.wave, psiRe[cell], psiIm[cell])
+	for x := range gx {
+		for y := range gy {
+			for z := range gz {
+				cell := x + gx*(y+gy*z)
+				psiIdx := z + gz*(y+gy*x)
+				mx := mom[cell*3+0]
+				my := mom[cell*3+1]
+				mz := mom[cell*3+2]
+				density := rho[cell]
+				wRe := psiRe[psiIdx]
+				wIm := psiIm[psiIdx]
+				momRho[cell*4+0] = mx
+				momRho[cell*4+1] = my
+				momRho[cell*4+2] = mz
+				momRho[cell*4+3] = density
+				energy[cell] = internal[cell]
+				waveReal[cell] = wRe
+				waveImag[cell] = wIm
+				scale.momentum = maxAbs32(scale.momentum, mx, my, mz)
+				scale.density = maxAbs32(scale.density, density)
+				scale.energy = maxAbs32(scale.energy, internal[cell])
+				scale.wave = maxAbs32(scale.wave, wRe, wIm)
+			}
+		}
 	}
 
 	return scale
@@ -510,15 +478,6 @@ func (fluid *workspace) allocateParticles(count int) {
 	fluid.posOut = fluid.gpu(particleCount * 3 * 4)
 	fluid.velOut = fluid.gpu(particleCount * 3 * 4)
 	fluid.heatOut = fluid.gpu(particleCount * 4)
-	fluid.cellIdx = fluid.gpu(particleCount * 4)
-	fluid.originalIdx = fluid.gpu(particleCount * 4)
-	fluid.sortedPos = fluid.gpu(particleCount * 3 * 4)
-	fluid.sortedVel = fluid.gpu(particleCount * 3 * 4)
-	fluid.sortedMass = fluid.gpu(particleCount * 4)
-	fluid.sortedHeat = fluid.gpu(particleCount * 4)
-	fluid.sortedEnergy = fluid.gpu(particleCount * 4)
-	fluid.headPhase = fluid.gpu(particleCount * 4)
-	fluid.headHeat = fluid.gpu(particleCount * 4)
 	fluid.couplingAmp = fluid.gpu(particleCount * 4)
 	fluid.pilotPrevious = fluid.gpu(particleCount * 3 * 4)
 	fluid.pilotReport = fluid.gpu(particleCount * 4 * 4)
@@ -535,13 +494,10 @@ func (fluid *workspace) closeParticles() {
 
 	for _, buffer := range []*Buffer{
 		fluid.coherencePosition, fluid.reciprocalForce, fluid.reciprocalAmplitude, fluid.reciprocalStatus,
-		fluid.headPhase, fluid.headHeat, fluid.couplingAmp, fluid.pilotPrevious, fluid.pilotReport, fluid.contactReport, fluid.particleStatus, fluid.phasePrior, fluid.phaseLedger,
+		fluid.couplingAmp, fluid.pilotPrevious, fluid.pilotReport, fluid.contactReport, fluid.particleStatus, fluid.phasePrior, fluid.phaseLedger,
 		fluid.pos, fluid.vel, fluid.mass, fluid.heat, fluid.oscEnergy, fluid.materialEnergy, fluid.materialEnergyOut,
 		fluid.phase, fluid.omega, fluid.amp,
 		fluid.posOut, fluid.velOut, fluid.heatOut,
-		fluid.cellIdx, fluid.originalIdx,
-		fluid.sortedPos, fluid.sortedVel,
-		fluid.sortedMass, fluid.sortedHeat, fluid.sortedEnergy,
 	} {
 		if buffer != nil {
 			buffer.Close()
@@ -552,8 +508,6 @@ func (fluid *workspace) closeParticles() {
 	fluid.reciprocalForce = nil
 	fluid.reciprocalAmplitude = nil
 	fluid.reciprocalStatus = nil
-	fluid.headPhase = nil
-	fluid.headHeat = nil
 	fluid.couplingAmp = nil
 	fluid.pilotPrevious = nil
 	fluid.pilotReport = nil
@@ -574,41 +528,26 @@ func (fluid *workspace) closeParticles() {
 	fluid.posOut = nil
 	fluid.velOut = nil
 	fluid.heatOut = nil
-	fluid.cellIdx = nil
-	fluid.originalIdx = nil
-	fluid.sortedPos = nil
-	fluid.sortedVel = nil
-	fluid.sortedMass = nil
-	fluid.sortedHeat = nil
-	fluid.sortedEnergy = nil
 }
 
 func (fluid *workspace) allBuffers() []*Buffer {
 	buffers := []*Buffer{
 		fluid.spectralPotential, fluid.spectralMetric,
-		fluid.reciprocalOldRe, fluid.reciprocalOldIm, fluid.reciprocalPotential,
+		fluid.reciprocalPotential,
 		fluid.rho, fluid.mom, fluid.energy,
-		fluid.rho1, fluid.mom1, fluid.energy1,
-		fluid.rho2, fluid.mom2, fluid.energy2,
-		fluid.k1Rho, fluid.k1Mom, fluid.k1Energy,
-		fluid.gravity, fluid.hydro, fluid.hydroOut, fluid.hydroWork1, fluid.hydroWork2, fluid.hydroStatus, fluid.hydroDiagnostics, fluid.acceleration, fluid.poissonState, fluid.poissonScratch, fluid.waveLedger, fluid.remapReport, fluid.gravityFluxBase, fluid.gravityPrior, fluid.gravityKickWork,
-		fluid.cellCounts, fluid.cellStarts, fluid.cellOffsets,
+		fluid.gravity, fluid.hydro, fluid.hydroOut, fluid.hydroWork1, fluid.hydroWork2, fluid.hydroStatus, fluid.hydroDiagnostics, fluid.acceleration, fluid.poissonState, fluid.remapReport, fluid.gravityFluxBase, fluid.gravityPrior, fluid.gravityKickWork,
 		fluid.psiRe, fluid.psiIm, fluid.psiStartRe, fluid.psiStartIm,
-		fluid.dbgHead, fluid.dbgWords,
 		fluid.omegaLattice, fluid.gateWidth,
-		fluid.accums, fluid.numCarriers,
+		fluid.numCarriers,
 		fluid.anchorIdx, fluid.anchorWeight,
 		fluid.psiModeReal, fluid.psiModeImag,
 		fluid.kineticReal, fluid.kineticImag,
 		fluid.binStarts, fluid.binnedIdx, fluid.binParams,
 		fluid.coherencePosition, fluid.reciprocalForce, fluid.reciprocalAmplitude, fluid.reciprocalStatus,
-		fluid.headPhase, fluid.headHeat, fluid.couplingAmp, fluid.pilotPrevious, fluid.pilotReport, fluid.contactReport, fluid.particleStatus, fluid.phasePrior, fluid.phaseLedger,
+		fluid.couplingAmp, fluid.pilotPrevious, fluid.pilotReport, fluid.contactReport, fluid.particleStatus, fluid.phasePrior, fluid.phaseLedger,
 		fluid.pos, fluid.vel, fluid.mass, fluid.heat, fluid.oscEnergy, fluid.materialEnergy, fluid.materialEnergyOut,
 		fluid.phase, fluid.omega, fluid.amp,
 		fluid.posOut, fluid.velOut, fluid.heatOut,
-		fluid.cellIdx, fluid.originalIdx,
-		fluid.sortedPos, fluid.sortedVel,
-		fluid.sortedMass, fluid.sortedHeat, fluid.sortedEnergy,
 	}
 	buffers = append(buffers, fluid.psiRealHeads...)
 	buffers = append(buffers, fluid.psiImagHeads...)

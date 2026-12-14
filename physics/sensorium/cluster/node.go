@@ -82,9 +82,29 @@ func (n *NodeDaemon) resolvePeerHost(explicit, listenAddr string) string {
 	}
 	host, _, err := net.SplitHostPort(listenAddr)
 	if err != nil || host == "" || host == "0.0.0.0" || host == "::" {
+		if ip := n.firstNonLoopbackIPv4(); ip != "" {
+			return ip
+		}
 		return "127.0.0.1"
 	}
 	return host
+}
+
+func (n *NodeDaemon) firstNonLoopbackIPv4() string {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return ""
+	}
+	for _, a := range addrs {
+		ipNet, ok := a.(*net.IPNet)
+		if !ok || ipNet.IP == nil || ipNet.IP.IsLoopback() {
+			continue
+		}
+		if v4 := ipNet.IP.To4(); v4 != nil && !v4.IsLinkLocalUnicast() {
+			return v4.String()
+		}
+	}
+	return ""
 }
 
 func (n *NodeDaemon) discoverDevicesLocked() {
@@ -251,6 +271,7 @@ func (n *NodeDaemon) SpawnWorker(_ context.Context, call proto.NodeManager_spawn
 		peer:              pb,
 		deviceOverride:    physID,
 		hasDeviceOverride: true,
+		onClose:           n.unregisterWorker,
 	}
 
 	n.mu.Lock()
@@ -270,6 +291,23 @@ func (n *NodeDaemon) SpawnWorker(_ context.Context, call proto.NodeManager_spawn
 		return err
 	}
 	return n.codec.EncodeError(se, nil)
+}
+
+func (n *NodeDaemon) unregisterWorker(target *WorkerService) {
+	if target == nil {
+		return
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	for i, w := range n.workers {
+		if w == target {
+			last := len(n.workers) - 1
+			n.workers[i] = n.workers[last]
+			n.workers[last] = nil
+			n.workers = n.workers[:last]
+			return
+		}
+	}
 }
 
 func (n *NodeDaemon) Close() error {

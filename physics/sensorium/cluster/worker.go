@@ -22,6 +22,19 @@ type WorkerService struct {
 	deviceOverride    int
 	hasDeviceOverride bool
 	closed            bool
+	onClose           func(*WorkerService)
+}
+
+func (w *WorkerService) requireSlab() (*sensorium.Slab, int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return nil, 0, fmt.Errorf("cluster worker: service closed")
+	}
+	if w.slab == nil {
+		return nil, 0, fmt.Errorf("cluster worker: slab not configured")
+	}
+	return w.slab, w.ranks, nil
 }
 
 func (w *WorkerService) writeStepErr(alloc func() (proto.StepError, error), err error) error {
@@ -88,12 +101,20 @@ func (w *WorkerService) SetPhysics(_ context.Context, call proto.Worker_setPhysi
 	if err != nil {
 		return err
 	}
+	slab, _, err := w.requireSlab()
+	if err != nil {
+		res, aErr := call.AllocResults()
+		if aErr != nil {
+			return aErr
+		}
+		return w.writeStepErr(res.NewErr, err)
+	}
 	ctrl := w.codec.DecodeControls(ctrlProto)
 	res, err := call.AllocResults()
 	if err != nil {
 		return err
 	}
-	return w.writeStepErr(res.NewErr, w.slab.ConfigurePhysics(ctrl))
+	return w.writeStepErr(res.NewErr, slab.ConfigurePhysics(ctrl))
 }
 
 func (w *WorkerService) SetSpectralGeometry(_ context.Context, call proto.Worker_setSpectralGeometry) error {
@@ -105,11 +126,19 @@ func (w *WorkerService) SetSpectralGeometry(_ context.Context, call proto.Worker
 	if err != nil {
 		return err
 	}
+	slab, _, err := w.requireSlab()
+	if err != nil {
+		res, aErr := call.AllocResults()
+		if aErr != nil {
+			return aErr
+		}
+		return w.writeStepErr(res.NewErr, err)
+	}
 	res, err := call.AllocResults()
 	if err != nil {
 		return err
 	}
-	err = w.slab.SetSpectralGeometry(w.codec.BytesToFloat32s(potRaw), w.codec.BytesToFloat32s(metRaw))
+	err = slab.SetSpectralGeometry(w.codec.BytesToFloat32s(potRaw), w.codec.BytesToFloat32s(metRaw))
 	return w.writeStepErr(res.NewErr, err)
 }
 
@@ -118,7 +147,15 @@ func (w *WorkerService) LoadParticles(_ context.Context, call proto.Worker_loadP
 	if err != nil {
 		return err
 	}
-	w.slab.LoadParticles(w.codec.DecodeState(ps))
+	slab, _, err := w.requireSlab()
+	if err != nil {
+		res, aErr := call.AllocResults()
+		if aErr != nil {
+			return aErr
+		}
+		return w.writeStepErr(res.NewErr, err)
+	}
+	slab.LoadParticles(w.codec.DecodeState(ps))
 	res, err := call.AllocResults()
 	if err != nil {
 		return err
@@ -127,7 +164,15 @@ func (w *WorkerService) LoadParticles(_ context.Context, call proto.Worker_loadP
 }
 
 func (w *WorkerService) StoreParticles(_ context.Context, call proto.Worker_storeParticles) error {
-	st := w.slab.StoreParticles()
+	slab, _, err := w.requireSlab()
+	if err != nil {
+		res, aErr := call.AllocResults()
+		if aErr != nil {
+			return aErr
+		}
+		return w.writeStepErr(res.NewErr, err)
+	}
+	st := slab.StoreParticles()
 	res, err := call.AllocResults()
 	if err != nil {
 		return err
@@ -143,9 +188,17 @@ func (w *WorkerService) StoreParticles(_ context.Context, call proto.Worker_stor
 }
 
 func (w *WorkerService) PackFields(_ context.Context, call proto.Worker_packFields) error {
-	momRho, e, wRe, wIm := w.slab.PackInterior()
-	omega, realPart, imagPart, linewidth := w.slab.SpectralModes()
-	cfg := w.slab.Config()
+	slab, _, err := w.requireSlab()
+	if err != nil {
+		res, aErr := call.AllocResults()
+		if aErr != nil {
+			return aErr
+		}
+		return w.writeStepErr(res.NewErr, err)
+	}
+	momRho, e, wRe, wIm := slab.PackInterior()
+	omega, realPart, imagPart, linewidth := slab.SpectralModes()
+	cfg := slab.Config()
 
 	res, err := call.AllocResults()
 	if err != nil {
@@ -188,13 +241,21 @@ func (w *WorkerService) PackFields(_ context.Context, call proto.Worker_packFiel
 }
 
 func (w *WorkerService) Checkpoint(_ context.Context, call proto.Worker_checkpoint) error {
+	slab, _, err := w.requireSlab()
+	if err != nil {
+		res, aErr := call.AllocResults()
+		if aErr != nil {
+			return aErr
+		}
+		return w.writeStepErr(res.NewErr, err)
+	}
 	args := call.Args()
 	slot := int(args.Slot())
 	switch args.Op() {
 	case proto.CheckpointOp_capture:
-		w.slab.CaptureCheckpoint(slot)
+		slab.CaptureCheckpoint(slot)
 	case proto.CheckpointOp_restore:
-		w.slab.RestoreCheckpoint(slot)
+		slab.RestoreCheckpoint(slot)
 	case proto.CheckpointOp_invalidate:
 	}
 	res, err := call.AllocResults()
@@ -205,8 +266,16 @@ func (w *WorkerService) Checkpoint(_ context.Context, call proto.Worker_checkpoi
 }
 
 func (w *WorkerService) BeginMacroHealth(_ context.Context, call proto.Worker_beginMacroHealth) error {
+	slab, _, err := w.requireSlab()
+	if err != nil {
+		res, aErr := call.AllocResults()
+		if aErr != nil {
+			return aErr
+		}
+		return w.writeStepErr(res.NewErr, err)
+	}
 	args := call.Args()
-	w.slab.BeginMacroHealth(args.PriorGravityField(), args.Exogenous())
+	slab.BeginMacroHealth(args.PriorGravityField(), args.Exogenous())
 	res, err := call.AllocResults()
 	if err != nil {
 		return err
@@ -215,9 +284,17 @@ func (w *WorkerService) BeginMacroHealth(_ context.Context, call proto.Worker_be
 }
 
 func (w *WorkerService) SetStepDeltaT(_ context.Context, call proto.Worker_setStepDeltaT) error {
+	slab, _, err := w.requireSlab()
+	if err != nil {
+		res, aErr := call.AllocResults()
+		if aErr != nil {
+			return aErr
+		}
+		return w.writeStepErr(res.NewErr, err)
+	}
 	args := call.Args()
-	w.slab.SetStepDeltaT(args.Dt())
-	w.slab.SetTime(args.PhysicalTime())
+	slab.SetStepDeltaT(args.Dt())
+	slab.SetTime(args.PhysicalTime())
 	res, err := call.AllocResults()
 	if err != nil {
 		return err
@@ -226,8 +303,12 @@ func (w *WorkerService) SetStepDeltaT(_ context.Context, call proto.Worker_setSt
 }
 
 func (w *WorkerService) ParticleTotals(_ context.Context, call proto.Worker_particleTotals) error {
-	mass, thermal, osc, kinetic, mom := w.slab.ParticleTotals()
-	mat := w.slab.MaterialTotal()
+	slab, _, err := w.requireSlab()
+	if err != nil {
+		return err
+	}
+	mass, thermal, osc, kinetic, mom := slab.ParticleTotals()
+	mat := slab.MaterialTotal()
 	res, err := call.AllocResults()
 	if err != nil {
 		return err
@@ -248,7 +329,15 @@ func (w *WorkerService) ParticleTotals(_ context.Context, call proto.Worker_part
 }
 
 func (w *WorkerService) DepositMaterial(_ context.Context, call proto.Worker_depositMaterial) error {
-	sum, depErr := w.slab.DepositMaterial()
+	slab, _, err := w.requireSlab()
+	if err != nil {
+		res, aErr := call.AllocResults()
+		if aErr != nil {
+			return aErr
+		}
+		return w.writeStepErr(res.NewErr, err)
+	}
+	sum, depErr := slab.DepositMaterial()
 	res, err := call.AllocResults()
 	if err != nil {
 		return err
@@ -263,12 +352,20 @@ func (w *WorkerService) DepositMaterial(_ context.Context, call proto.Worker_dep
 }
 
 func (w *WorkerService) FinalizeDepositResidual(_ context.Context, call proto.Worker_finalizeDepositResidual) error {
+	slab, _, err := w.requireSlab()
+	if err != nil {
+		res, aErr := call.AllocResults()
+		if aErr != nil {
+			return aErr
+		}
+		return w.writeStepErr(res.NewErr, err)
+	}
 	args := call.Args()
-	finErr := w.slab.FinalizeDepositResidual(args.GlobalDeposited(), args.GlobalMaterial(), args.IsPrimary())
-	interior := w.slab.InteriorHydroEnergy()
+	finErr := slab.FinalizeDepositResidual(args.GlobalDeposited(), args.GlobalMaterial(), args.IsPrimary())
+	interior := slab.InteriorHydroEnergy()
 	var stab sensorium.StabilitySummary
 	if finErr == nil {
-		stab, finErr = w.slab.LocalStability()
+		stab, finErr = slab.LocalStability()
 	}
 
 	res, err := call.AllocResults()
@@ -292,6 +389,14 @@ func (w *WorkerService) FinalizeDepositResidual(_ context.Context, call proto.Wo
 }
 
 func (w *WorkerService) ApplyStabilityLimits(_ context.Context, call proto.Worker_applyStabilityLimits) error {
+	slab, _, err := w.requireSlab()
+	if err != nil {
+		res, aErr := call.AllocResults()
+		if aErr != nil {
+			return aErr
+		}
+		return w.writeStepErr(res.NewErr, err)
+	}
 	gs, err := call.Args().Global()
 	if err != nil {
 		return err
@@ -306,7 +411,7 @@ func (w *WorkerService) ApplyStabilityLimits(_ context.Context, call proto.Worke
 		ContactDT:      gs.ContactDT(),
 		ContactElastic: gs.ContactElastic(),
 	}
-	bound := w.slab.ApplyStabilityLimits(stab)
+	bound := slab.ApplyStabilityLimits(stab)
 	res, err := call.AllocResults()
 	if err != nil {
 		return err
@@ -316,6 +421,14 @@ func (w *WorkerService) ApplyStabilityLimits(_ context.Context, call proto.Worke
 }
 
 func (w *WorkerService) ExchangeHalo(ctx context.Context, call proto.Worker_exchangeHalo) error {
+	slab, ranks, err := w.requireSlab()
+	if err != nil {
+		res, aErr := call.AllocResults()
+		if aErr != nil {
+			return aErr
+		}
+		return w.writeStepErr(res.NewErr, err)
+	}
 	args := call.Args()
 	kind := args.Kind()
 	tag := args.Tag()
@@ -324,20 +437,20 @@ func (w *WorkerService) ExchangeHalo(ctx context.Context, call proto.Worker_exch
 
 	switch kind {
 	case proto.HaloKind_depositRightGhost:
-		if w.ranks > 1 {
-			rightGhost := w.slab.DepositRightGhost()
+		if ranks > 1 {
+			rightGhost := slab.DepositRightGhost()
 			leftPlane, pErr := w.peer.ExchangeDepositRight(ctx, tag, rightGhost)
 			if pErr != nil {
 				exErr = pErr
 			} else {
-				w.slab.AddLeftDepositGhost(leftPlane)
-				w.slab.ClearHydroGhosts()
+				slab.AddLeftDepositGhost(leftPlane)
+				slab.ClearHydroGhosts()
 			}
 		} else {
-			w.slab.ClearHydroGhosts()
+			slab.ClearHydroGhosts()
 		}
 		if exErr == nil {
-			interior = w.slab.InteriorHydroEnergy()
+			interior = slab.InteriorHydroEnergy()
 		}
 	case proto.HaloKind_hydro, proto.HaloKind_hydroWork1, proto.HaloKind_fluxBase:
 		bufKind := 0
@@ -346,15 +459,15 @@ func (w *WorkerService) ExchangeHalo(ctx context.Context, call proto.Worker_exch
 		} else if kind == proto.HaloKind_fluxBase {
 			bufKind = 2
 		}
-		if w.ranks > 1 {
-			lb := w.slab.HydroBoundary(bufKind, 0)
-			rb := w.slab.HydroBoundary(bufKind, 1)
+		if ranks > 1 {
+			lb := slab.HydroBoundary(bufKind, 0)
+			rb := slab.HydroBoundary(bufKind, 1)
 			lh, rh, pErr := w.peer.ExchangeHalo(ctx, kind, tag, lb, rb)
 			if pErr != nil {
 				exErr = pErr
 			} else {
-				w.slab.ApplyHydroHalo(bufKind, 0, lh)
-				w.slab.ApplyHydroHalo(bufKind, 1, rh)
+				slab.ApplyHydroHalo(bufKind, 0, lh)
+				slab.ApplyHydroHalo(bufKind, 1, rh)
 			}
 		}
 	case proto.HaloKind_phi, proto.HaloKind_phiPrior:
@@ -362,57 +475,57 @@ func (w *WorkerService) ExchangeHalo(ctx context.Context, call proto.Worker_exch
 		if kind == proto.HaloKind_phiPrior {
 			bufKind = 1
 		}
-		if w.ranks > 1 {
-			lb := w.slab.PhiBoundary(bufKind, 0)
-			rb := w.slab.PhiBoundary(bufKind, 1)
+		if ranks > 1 {
+			lb := slab.PhiBoundary(bufKind, 0)
+			rb := slab.PhiBoundary(bufKind, 1)
 			lh, rh, pErr := w.peer.ExchangeHalo(ctx, kind, tag, lb, rb)
 			if pErr != nil {
 				exErr = pErr
 			} else {
-				w.slab.ApplyPhiHalo(bufKind, 0, lh)
-				w.slab.ApplyPhiHalo(bufKind, 1, rh)
+				slab.ApplyPhiHalo(bufKind, 0, lh)
+				slab.ApplyPhiHalo(bufKind, 1, rh)
 			}
 		}
 	case proto.HaloKind_psi:
-		if w.ranks > 1 {
-			lb := w.slab.PsiBoundary(0)
-			rb := w.slab.PsiBoundary(1)
+		if ranks > 1 {
+			lb := slab.PsiBoundary(0)
+			rb := slab.PsiBoundary(1)
 			lh, rh, pErr := w.peer.ExchangeHalo(ctx, kind, tag, lb, rb)
 			if pErr != nil {
 				exErr = pErr
 			} else {
-				w.slab.ApplyPsiHalo(0, lh)
-				w.slab.ApplyPsiHalo(1, rh)
+				slab.ApplyPsiHalo(0, lh)
+				slab.ApplyPsiHalo(1, rh)
 			}
 		}
 	case proto.HaloKind_contactGhosts:
-		if w.ranks > 1 {
-			lo := w.slab.ContactBoundaryParticles(0)
-			ro := w.slab.ContactBoundaryParticles(1)
+		if ranks > 1 {
+			lo := slab.ContactBoundaryParticles(0)
+			ro := slab.ContactBoundaryParticles(1)
 			li, ri, pErr := w.peer.ExchangeParticles(ctx, tag, lo, ro)
 			if pErr != nil {
 				exErr = pErr
 			} else {
-				w.slab.SetContactGhosts(li, ri)
+				slab.SetContactGhosts(li, ri)
 			}
 		}
 	case proto.HaloKind_depositBothGhosts:
-		if w.ranks > 1 {
-			lg := w.slab.DepositLeftGhost()
-			rg := w.slab.DepositRightGhost()
+		if ranks > 1 {
+			lg := slab.DepositLeftGhost()
+			rg := slab.DepositRightGhost()
 			lh, rh, pErr := w.peer.ExchangeHalo(ctx, kind, tag, lg, rg)
 			if pErr != nil {
 				exErr = pErr
 			} else {
-				w.slab.AddLeftDepositGhost(lh)
-				w.slab.AddRightDepositGhost(rh)
-				w.slab.ClearHydroGhosts()
+				slab.AddLeftDepositGhost(lh)
+				slab.AddRightDepositGhost(rh)
+				slab.ClearHydroGhosts()
 			}
 		} else {
-			w.slab.ClearHydroGhosts()
+			slab.ClearHydroGhosts()
 		}
 		if exErr == nil {
-			interior = w.slab.InteriorHydroEnergy()
+			interior = slab.InteriorHydroEnergy()
 		}
 	default:
 		exErr = fmt.Errorf("cluster worker: unknown halo kind %d", kind)
@@ -427,29 +540,45 @@ func (w *WorkerService) ExchangeHalo(ctx context.Context, call proto.Worker_exch
 }
 
 func (w *WorkerService) MigrateParticles(ctx context.Context, call proto.Worker_migrateParticles) error {
+	slab, ranks, err := w.requireSlab()
+	if err != nil {
+		res, aErr := call.AllocResults()
+		if aErr != nil {
+			return aErr
+		}
+		return w.writeStepErr(res.NewErr, err)
+	}
 	tag := call.Args().Tag()
 	var migErr error
-	if w.ranks > 1 {
-		leftOut, rightOut := w.slab.ExtractMigratingParticles()
+	if ranks > 1 {
+		leftOut, rightOut := slab.ExtractMigratingParticles()
 		leftIn, rightIn, pErr := w.peer.ExchangeParticles(ctx, tag, leftOut, rightOut)
 		if pErr != nil {
 			migErr = pErr
 		} else {
-			w.slab.AbsorbParticles(leftIn)
-			w.slab.AbsorbParticles(rightIn)
+			slab.AbsorbParticles(leftIn)
+			slab.AbsorbParticles(rightIn)
 		}
 	}
 	res, err := call.AllocResults()
 	if err != nil {
 		return err
 	}
-	res.SetRemaining(int32(w.slab.ParticleCount()))
+	res.SetRemaining(int32(slab.ParticleCount()))
 	return w.writeStepErr(res.NewErr, migErr)
 }
 
 func (w *WorkerService) ContactKick(_ context.Context, call proto.Worker_contactKick) error {
+	slab, _, err := w.requireSlab()
+	if err != nil {
+		res, aErr := call.AllocResults()
+		if aErr != nil {
+			return aErr
+		}
+		return w.writeStepErr(res.NewErr, err)
+	}
 	args := call.Args()
-	cs, cErr := w.slab.ContactKick(args.Dt(), args.RatesOnly())
+	cs, cErr := slab.ContactKick(args.Dt(), args.RatesOnly())
 	res, err := call.AllocResults()
 	if err != nil {
 		return err
@@ -467,7 +596,15 @@ func (w *WorkerService) ContactKick(_ context.Context, call proto.Worker_contact
 }
 
 func (w *WorkerService) PoissonInitForwardYZ(_ context.Context, call proto.Worker_poissonInitForwardYZ) error {
-	spec, pErr := w.slab.PoissonInitAndForwardYZ(call.Args().GravityG())
+	slab, _, err := w.requireSlab()
+	if err != nil {
+		res, aErr := call.AllocResults()
+		if aErr != nil {
+			return aErr
+		}
+		return w.writeStepErr(res.NewErr, err)
+	}
+	spec, pErr := slab.PoissonInitAndForwardYZ(call.Args().GravityG())
 	res, err := call.AllocResults()
 	if err != nil {
 		return err
@@ -483,7 +620,15 @@ func (w *WorkerService) PoissonPencilPass(_ context.Context, call proto.Worker_p
 	if err != nil {
 		return err
 	}
-	out, pErr := w.slab.PoissonPencilPass(w.codec.BytesToFloat32s(raw))
+	slab, _, err := w.requireSlab()
+	if err != nil {
+		res, aErr := call.AllocResults()
+		if aErr != nil {
+			return aErr
+		}
+		return w.writeStepErr(res.NewErr, err)
+	}
+	out, pErr := slab.PoissonPencilPass(w.codec.BytesToFloat32s(raw))
 	res, err := call.AllocResults()
 	if err != nil {
 		return err
@@ -499,7 +644,15 @@ func (w *WorkerService) PoissonBackwardExport(_ context.Context, call proto.Work
 	if err != nil {
 		return err
 	}
-	pErr := w.slab.PoissonBackwardYZAndExport(w.codec.BytesToFloat32s(raw))
+	slab, _, err := w.requireSlab()
+	if err != nil {
+		res, aErr := call.AllocResults()
+		if aErr != nil {
+			return aErr
+		}
+		return w.writeStepErr(res.NewErr, err)
+	}
+	pErr := slab.PoissonBackwardYZAndExport(w.codec.BytesToFloat32s(raw))
 	res, err := call.AllocResults()
 	if err != nil {
 		return err
@@ -508,7 +661,15 @@ func (w *WorkerService) PoissonBackwardExport(_ context.Context, call proto.Work
 }
 
 func (w *WorkerService) PoissonGradStats(_ context.Context, call proto.Worker_poissonGradStats) error {
-	gs, pErr := w.slab.PoissonGradAndStats(call.Args().Dt())
+	slab, _, err := w.requireSlab()
+	if err != nil {
+		res, aErr := call.AllocResults()
+		if aErr != nil {
+			return aErr
+		}
+		return w.writeStepErr(res.NewErr, err)
+	}
+	gs, pErr := slab.PoissonGradAndStats(call.Args().Dt())
 	res, err := call.AllocResults()
 	if err != nil {
 		return err
@@ -524,10 +685,18 @@ func (w *WorkerService) PoissonGradStats(_ context.Context, call proto.Worker_po
 }
 
 func (w *WorkerService) GravityKick(_ context.Context, call proto.Worker_gravityKick) error {
+	slab, _, err := w.requireSlab()
+	if err != nil {
+		res, aErr := call.AllocResults()
+		if aErr != nil {
+			return aErr
+		}
+		return w.writeStepErr(res.NewErr, err)
+	}
 	args := call.Args()
-	delta, kErr := w.slab.GravityKick(args.Dt(), int(args.Stage()), args.GlobalFieldEnergy(), args.IsPrimary())
+	delta, kErr := slab.GravityKick(args.Dt(), int(args.Stage()), args.GlobalFieldEnergy(), args.IsPrimary())
 	if kErr == nil && args.SaveStage() {
-		w.slab.SaveGravityStage()
+		slab.SaveGravityStage()
 	}
 	res, err := call.AllocResults()
 	if err != nil {
@@ -538,7 +707,15 @@ func (w *WorkerService) GravityKick(_ context.Context, call proto.Worker_gravity
 }
 
 func (w *WorkerService) HydroStage1(_ context.Context, call proto.Worker_hydroStage1) error {
-	hErr := w.slab.HydroStage1(call.Args().Dt())
+	slab, _, err := w.requireSlab()
+	if err != nil {
+		res, aErr := call.AllocResults()
+		if aErr != nil {
+			return aErr
+		}
+		return w.writeStepErr(res.NewErr, err)
+	}
+	hErr := slab.HydroStage1(call.Args().Dt())
 	res, err := call.AllocResults()
 	if err != nil {
 		return err
@@ -547,7 +724,15 @@ func (w *WorkerService) HydroStage1(_ context.Context, call proto.Worker_hydroSt
 }
 
 func (w *WorkerService) HydroStage2Budget(_ context.Context, call proto.Worker_hydroStage2Budget) error {
-	gs, gErr := w.slab.HydroStage2AndBudget(call.Args().Dt())
+	slab, _, err := w.requireSlab()
+	if err != nil {
+		res, aErr := call.AllocResults()
+		if aErr != nil {
+			return aErr
+		}
+		return w.writeStepErr(res.NewErr, err)
+	}
+	gs, gErr := slab.HydroStage2AndBudget(call.Args().Dt())
 	res, err := call.AllocResults()
 	if err != nil {
 		return err
@@ -567,8 +752,16 @@ func (w *WorkerService) HydroStage2Budget(_ context.Context, call proto.Worker_h
 }
 
 func (w *WorkerService) GravityCompatibleFinalize(_ context.Context, call proto.Worker_gravityCompatibleFinalize) error {
+	slab, _, err := w.requireSlab()
+	if err != nil {
+		res, aErr := call.AllocResults()
+		if aErr != nil {
+			return aErr
+		}
+		return w.writeStepErr(res.NewErr, err)
+	}
 	args := call.Args()
-	compat, fErr := w.slab.GravityCompatibleAndFinalize(
+	compat, fErr := slab.GravityCompatibleAndFinalize(
 		args.Dt(), args.BeforeEnergy(), args.GravityWorkDelta(),
 		args.FieldBefore(), args.FieldAfter(), args.IsPrimary(),
 	)
@@ -581,7 +774,15 @@ func (w *WorkerService) GravityCompatibleFinalize(_ context.Context, call proto.
 }
 
 func (w *WorkerService) ExportDual(_ context.Context, call proto.Worker_exportDual) error {
-	eErr := w.slab.ExportDual()
+	slab, _, err := w.requireSlab()
+	if err != nil {
+		res, aErr := call.AllocResults()
+		if aErr != nil {
+			return aErr
+		}
+		return w.writeStepErr(res.NewErr, err)
+	}
+	eErr := slab.ExportDual()
 	res, err := call.AllocResults()
 	if err != nil {
 		return err
@@ -590,13 +791,21 @@ func (w *WorkerService) ExportDual(_ context.Context, call proto.Worker_exportDu
 }
 
 func (w *WorkerService) GatherDual(_ context.Context, call proto.Worker_gatherDual) error {
-	gErr := w.slab.GatherDual(call.Args().Dt())
+	slab, _, err := w.requireSlab()
+	if err != nil {
+		res, aErr := call.AllocResults()
+		if aErr != nil {
+			return aErr
+		}
+		return w.writeStepErr(res.NewErr, err)
+	}
+	gErr := slab.GatherDual(call.Args().Dt())
 	var pos, mass []float32
 	var stats sensorium.RemapCellSummary
 	if gErr == nil {
-		pos = w.slab.GatheredPositions()
-		mass = w.slab.GatheredMasses()
-		stats = w.slab.RemapActiveStats()
+		pos = slab.GatheredPositions()
+		mass = slab.GatheredMasses()
+		stats = slab.RemapActiveStats()
 	}
 	res, err := call.AllocResults()
 	if err != nil {
@@ -631,6 +840,14 @@ func (w *WorkerService) GatherDual(_ context.Context, call proto.Worker_gatherDu
 }
 
 func (w *WorkerService) RemapRowStep(_ context.Context, call proto.Worker_remapRowStep) error {
+	slab, _, err := w.requireSlab()
+	if err != nil {
+		res, aErr := call.AllocResults()
+		if aErr != nil {
+			return aErr
+		}
+		return w.writeStepErr(res.NewErr, err)
+	}
 	args := call.Args()
 	posRaw, err := args.PosGlobal()
 	if err != nil {
@@ -640,7 +857,7 @@ func (w *WorkerService) RemapRowStep(_ context.Context, call proto.Worker_remapR
 	if err != nil {
 		return err
 	}
-	rErr := w.slab.RemapRowStep(
+	rErr := slab.RemapRowStep(
 		w.codec.BytesToFloat32s(posRaw),
 		w.codec.BytesToFloat32s(colsRaw),
 		args.Width(), args.MassScale(), args.ResetCols(),
@@ -653,12 +870,20 @@ func (w *WorkerService) RemapRowStep(_ context.Context, call proto.Worker_remapR
 }
 
 func (w *WorkerService) RemapColPartial(_ context.Context, call proto.Worker_remapColPartial) error {
+	slab, _, err := w.requireSlab()
+	if err != nil {
+		res, aErr := call.AllocResults()
+		if aErr != nil {
+			return aErr
+		}
+		return w.writeStepErr(res.NewErr, err)
+	}
 	args := call.Args()
 	posRaw, err := args.PosGlobal()
 	if err != nil {
 		return err
 	}
-	partial, peakVel, rErr := w.slab.RemapColPartial(
+	partial, peakVel, rErr := slab.RemapColPartial(
 		w.codec.BytesToFloat32s(posRaw),
 		args.Width(), args.MassScale(),
 	)
@@ -676,12 +901,20 @@ func (w *WorkerService) RemapColPartial(_ context.Context, call proto.Worker_rem
 }
 
 func (w *WorkerService) RemapResidual(_ context.Context, call proto.Worker_remapResidual) error {
+	slab, _, err := w.requireSlab()
+	if err != nil {
+		res, aErr := call.AllocResults()
+		if aErr != nil {
+			return aErr
+		}
+		return w.writeStepErr(res.NewErr, err)
+	}
 	args := call.Args()
 	colsRaw, err := args.ColsGlobal()
 	if err != nil {
 		return err
 	}
-	worst, rErr := w.slab.RemapResidual(
+	worst, rErr := slab.RemapResidual(
 		w.codec.BytesToFloat32s(colsRaw),
 		int(args.Np()), args.Width(), args.MassScale(),
 	)
@@ -694,7 +927,15 @@ func (w *WorkerService) RemapResidual(_ context.Context, call proto.Worker_remap
 }
 
 func (w *WorkerService) GravityRemapPhiSample(_ context.Context, call proto.Worker_gravityRemapPhiSample) error {
-	phi, rErr := w.slab.GravityRemapPhiSample()
+	slab, _, err := w.requireSlab()
+	if err != nil {
+		res, aErr := call.AllocResults()
+		if aErr != nil {
+			return aErr
+		}
+		return w.writeStepErr(res.NewErr, err)
+	}
+	phi, rErr := slab.GravityRemapPhiSample()
 	res, err := call.AllocResults()
 	if err != nil {
 		return err
@@ -706,7 +947,15 @@ func (w *WorkerService) GravityRemapPhiSample(_ context.Context, call proto.Work
 }
 
 func (w *WorkerService) PrepareRemapGravity(_ context.Context, call proto.Worker_prepareRemapGravity) error {
-	rErr := w.slab.PrepareRemapGravityDeposit()
+	slab, _, err := w.requireSlab()
+	if err != nil {
+		res, aErr := call.AllocResults()
+		if aErr != nil {
+			return aErr
+		}
+		return w.writeStepErr(res.NewErr, err)
+	}
+	rErr := slab.PrepareRemapGravityDeposit()
 	res, err := call.AllocResults()
 	if err != nil {
 		return err
@@ -715,7 +964,15 @@ func (w *WorkerService) PrepareRemapGravity(_ context.Context, call proto.Worker
 }
 
 func (w *WorkerService) RestoreHydroAfterRemapGravity(_ context.Context, call proto.Worker_restoreHydroAfterRemapGravity) error {
-	w.slab.RestoreHydroAfterRemapGravity()
+	slab, _, err := w.requireSlab()
+	if err != nil {
+		res, aErr := call.AllocResults()
+		if aErr != nil {
+			return aErr
+		}
+		return w.writeStepErr(res.NewErr, err)
+	}
+	slab.RestoreHydroAfterRemapGravity()
 	res, err := call.AllocResults()
 	if err != nil {
 		return err
@@ -724,6 +981,14 @@ func (w *WorkerService) RestoreHydroAfterRemapGravity(_ context.Context, call pr
 }
 
 func (w *WorkerService) RemapMoments1(_ context.Context, call proto.Worker_remapMoments1) error {
+	slab, _, err := w.requireSlab()
+	if err != nil {
+		res, aErr := call.AllocResults()
+		if aErr != nil {
+			return aErr
+		}
+		return w.writeStepErr(res.NewErr, err)
+	}
 	args := call.Args()
 	lsRaw, err := args.LsGlobal()
 	if err != nil {
@@ -733,7 +998,7 @@ func (w *WorkerService) RemapMoments1(_ context.Context, call proto.Worker_remap
 	if err != nil {
 		return err
 	}
-	mom, rErr := w.slab.RemapMoments1(
+	mom, rErr := slab.RemapMoments1(
 		w.codec.BytesToFloat32s(lsRaw),
 		w.codec.BytesToFloat32s(rvRaw),
 		args.Width(), args.MassScale(),
@@ -749,6 +1014,14 @@ func (w *WorkerService) RemapMoments1(_ context.Context, call proto.Worker_remap
 }
 
 func (w *WorkerService) RemapMoments2(_ context.Context, call proto.Worker_remapMoments2) error {
+	slab, _, err := w.requireSlab()
+	if err != nil {
+		res, aErr := call.AllocResults()
+		if aErr != nil {
+			return aErr
+		}
+		return w.writeStepErr(res.NewErr, err)
+	}
 	args := call.Args()
 	lsRaw, err := args.LsGlobal()
 	if err != nil {
@@ -766,7 +1039,7 @@ func (w *WorkerService) RemapMoments2(_ context.Context, call proto.Worker_remap
 	if err != nil {
 		return err
 	}
-	vw, rErr := w.slab.RemapMoments2(
+	vw, rErr := slab.RemapMoments2(
 		w.codec.BytesToFloat32s(lsRaw),
 		w.codec.BytesToFloat32s(rvRaw),
 		w.codec.BytesToFloat32s(dvRaw),
@@ -784,6 +1057,14 @@ func (w *WorkerService) RemapMoments2(_ context.Context, call proto.Worker_remap
 }
 
 func (w *WorkerService) RemapCommit(_ context.Context, call proto.Worker_remapCommit) error {
+	slab, _, err := w.requireSlab()
+	if err != nil {
+		res, aErr := call.AllocResults()
+		if aErr != nil {
+			return aErr
+		}
+		return w.writeStepErr(res.NewErr, err)
+	}
 	args := call.Args()
 	velRaw, err := args.VelLocal()
 	if err != nil {
@@ -821,7 +1102,7 @@ func (w *WorkerService) RemapCommit(_ context.Context, call proto.Worker_remapCo
 			sum.MomentumResidual[a] = mr.At(a)
 		}
 	}
-	cErr := w.slab.RemapCommit(
+	cErr := slab.RemapCommit(
 		w.codec.BytesToFloat32s(velRaw),
 		w.codec.BytesToFloat32s(heatRaw),
 		w.codec.BytesToFloat32s(totRaw),
@@ -836,10 +1117,18 @@ func (w *WorkerService) RemapCommit(_ context.Context, call proto.Worker_remapCo
 }
 
 func (w *WorkerService) PlanckExchange(_ context.Context, call proto.Worker_planckExchange) error {
-	ps, pErr := w.slab.PlanckExchange(call.Args().Dt())
+	slab, _, err := w.requireSlab()
+	if err != nil {
+		res, aErr := call.AllocResults()
+		if aErr != nil {
+			return aErr
+		}
+		return w.writeStepErr(res.NewErr, err)
+	}
+	ps, pErr := slab.PlanckExchange(call.Args().Dt())
 	var tempSum, massSum float64
 	if pErr == nil {
-		tempSum, massSum, pErr = w.slab.ThermalBathSums()
+		tempSum, massSum, pErr = slab.ThermalBathSums()
 	}
 	res, err := call.AllocResults()
 	if err != nil {
@@ -857,7 +1146,15 @@ func (w *WorkerService) PlanckExchange(_ context.Context, call proto.Worker_plan
 }
 
 func (w *WorkerService) TopAnchorCandidates(_ context.Context, call proto.Worker_topAnchorCandidates) error {
-	cands := w.slab.TopAnchorCandidates()
+	slab, _, err := w.requireSlab()
+	if err != nil {
+		res, aErr := call.AllocResults()
+		if aErr != nil {
+			return aErr
+		}
+		return w.writeStepErr(res.NewErr, err)
+	}
+	cands := slab.TopAnchorCandidates()
 	res, err := call.AllocResults()
 	if err != nil {
 		return err
@@ -888,13 +1185,21 @@ func (w *WorkerService) TopAnchorCandidates(_ context.Context, call proto.Worker
 }
 
 func (w *WorkerService) CoherenceAccumulate(_ context.Context, call proto.Worker_coherenceAccumulate) error {
+	slab, _, err := w.requireSlab()
+	if err != nil {
+		res, aErr := call.AllocResults()
+		if aErr != nil {
+			return aErr
+		}
+		return w.writeStepErr(res.NewErr, err)
+	}
 	args := call.Args()
-	w.slab.SetSigmaDiagnostics(args.SigmaRaw(), args.SigmaUsed(), args.SigmaUniform())
+	slab.SetSigmaDiagnostics(args.SigmaRaw(), args.SigmaUsed(), args.SigmaUniform())
 	ap, err := args.Anchors()
 	if err != nil {
 		return err
 	}
-	acc, aErr := w.slab.CoherenceAccumulate(args.Dt(), args.GlobalSigma(), w.codec.DecodeGlobalAnchors(ap))
+	acc, aErr := slab.CoherenceAccumulate(args.Dt(), args.GlobalSigma(), w.codec.DecodeGlobalAnchors(ap))
 	res, err := call.AllocResults()
 	if err != nil {
 		return err
@@ -906,6 +1211,14 @@ func (w *WorkerService) CoherenceAccumulate(_ context.Context, call proto.Worker
 }
 
 func (w *WorkerService) CoherenceGPEReciprocal(_ context.Context, call proto.Worker_coherenceGPEReciprocal) error {
+	slab, _, err := w.requireSlab()
+	if err != nil {
+		res, aErr := call.AllocResults()
+		if aErr != nil {
+			return aErr
+		}
+		return w.writeStepErr(res.NewErr, err)
+	}
 	args := call.Args()
 	accRaw, err := args.GlobalAccums()
 	if err != nil {
@@ -915,7 +1228,7 @@ func (w *WorkerService) CoherenceGPEReciprocal(_ context.Context, call proto.Wor
 	if err != nil {
 		return err
 	}
-	gpe, gErr := w.slab.CoherenceGPEAndReciprocal(
+	gpe, gErr := slab.CoherenceGPEAndReciprocal(
 		args.Dt(), w.codec.BytesToUint32s(accRaw), args.GlobalSigma(),
 		w.codec.DecodeGlobalAnchors(ap), args.RngSeed(),
 	)
@@ -933,6 +1246,14 @@ func (w *WorkerService) CoherenceGPEReciprocal(_ context.Context, call proto.Wor
 }
 
 func (w *WorkerService) CoherenceCommit(_ context.Context, call proto.Worker_coherenceCommit) error {
+	slab, _, err := w.requireSlab()
+	if err != nil {
+		res, aErr := call.AllocResults()
+		if aErr != nil {
+			return aErr
+		}
+		return w.writeStepErr(res.NewErr, err)
+	}
 	args := call.Args()
 	potRaw, err := args.GlobalPot()
 	if err != nil {
@@ -946,7 +1267,7 @@ func (w *WorkerService) CoherenceCommit(_ context.Context, call proto.Worker_coh
 	if err != nil {
 		return err
 	}
-	cErr := w.slab.CoherenceCommit(
+	cErr := slab.CoherenceCommit(
 		args.Dt(), w.codec.BytesToFloat32s(potRaw), w.codec.BytesToFloat32s(reactRaw),
 		args.GlobalSigma(), w.codec.DecodeGlobalAnchors(ap), args.IsPrimary(),
 	)
@@ -958,12 +1279,20 @@ func (w *WorkerService) CoherenceCommit(_ context.Context, call proto.Worker_coh
 }
 
 func (w *WorkerService) ProjectSpatialWave(_ context.Context, call proto.Worker_projectSpatialWave) error {
+	slab, _, err := w.requireSlab()
+	if err != nil {
+		res, aErr := call.AllocResults()
+		if aErr != nil {
+			return aErr
+		}
+		return w.writeStepErr(res.NewErr, err)
+	}
 	args := call.Args()
 	ap, err := args.Anchors()
 	if err != nil {
 		return err
 	}
-	pErr := w.slab.ProjectSpatialWave(int(args.GlobalParticles()), args.GlobalSigma(), w.codec.DecodeGlobalAnchors(ap))
+	pErr := slab.ProjectSpatialWave(int(args.GlobalParticles()), args.GlobalSigma(), w.codec.DecodeGlobalAnchors(ap))
 	res, err := call.AllocResults()
 	if err != nil {
 		return err
@@ -972,7 +1301,15 @@ func (w *WorkerService) ProjectSpatialWave(_ context.Context, call proto.Worker_
 }
 
 func (w *WorkerService) GatherPilotWave(_ context.Context, call proto.Worker_gatherPilotWave) error {
-	ps, pErr := w.slab.GatherPilotWave(call.Args().Dt())
+	slab, _, err := w.requireSlab()
+	if err != nil {
+		res, aErr := call.AllocResults()
+		if aErr != nil {
+			return aErr
+		}
+		return w.writeStepErr(res.NewErr, err)
+	}
+	ps, pErr := slab.GatherPilotWave(call.Args().Dt())
 	res, err := call.AllocResults()
 	if err != nil {
 		return err
@@ -994,11 +1331,19 @@ func (w *WorkerService) GatherPilotWave(_ context.Context, call proto.Worker_gat
 }
 
 func (w *WorkerService) ApplyPilotHealth(_ context.Context, call proto.Worker_applyPilotHealth) error {
+	slab, _, err := w.requireSlab()
+	if err != nil {
+		res, aErr := call.AllocResults()
+		if aErr != nil {
+			return aErr
+		}
+		return w.writeStepErr(res.NewErr, err)
+	}
 	p, err := call.Args().Pilot()
 	if err != nil {
 		return err
 	}
-	w.slab.ApplyPilotHealth(sensorium.PilotHealth{
+	slab.ApplyPilotHealth(sensorium.PilotHealth{
 		DensityP01:          p.DensityP01(),
 		DensityP10:          p.DensityP10(),
 		DensityMedian:       p.DensityMedian(),
@@ -1017,7 +1362,15 @@ func (w *WorkerService) ApplyPilotHealth(_ context.Context, call proto.Worker_ap
 }
 
 func (w *WorkerService) MeasureHealthObserve(_ context.Context, call proto.Worker_measureHealthObserve) error {
-	sum, mErr := w.slab.MeasureHealthAndObserve()
+	slab, _, err := w.requireSlab()
+	if err != nil {
+		res, aErr := call.AllocResults()
+		if aErr != nil {
+			return aErr
+		}
+		return w.writeStepErr(res.NewErr, err)
+	}
+	sum, mErr := slab.MeasureHealthAndObserve()
 	res, err := call.AllocResults()
 	if err != nil {
 		return err
@@ -1033,6 +1386,14 @@ func (w *WorkerService) MeasureHealthObserve(_ context.Context, call proto.Worke
 }
 
 func (w *WorkerService) FinalizeStep(_ context.Context, call proto.Worker_finalizeStep) error {
+	slab, _, err := w.requireSlab()
+	if err != nil {
+		res, aErr := call.AllocResults()
+		if aErr != nil {
+			return aErr
+		}
+		return w.writeStepErr(res.NewErr, err)
+	}
 	args := call.Args()
 	ip, err := args.Integ()
 	if err != nil {
@@ -1055,7 +1416,7 @@ func (w *WorkerService) FinalizeStep(_ context.Context, call proto.Worker_finali
 		Substeps:     int(ip.Substeps()),
 		Rejections:   int(ip.Rejections()),
 	}
-	fErr := w.slab.FinalizeStep(args.AcceptedDT(), h, args.BalanceResidual(), args.IsPrimary())
+	fErr := slab.FinalizeStep(args.AcceptedDT(), h, args.BalanceResidual(), args.IsPrimary())
 	res, err := call.AllocResults()
 	if err != nil {
 		return err
@@ -1084,8 +1445,10 @@ func (w *WorkerService) Shutdown() {
 	w.closed = true
 	slab := w.slab
 	peer := w.peer
+	onClose := w.onClose
 	w.slab = nil
 	w.peer = nil
+	w.onClose = nil
 	w.mu.Unlock()
 
 	if slab != nil {
@@ -1093,5 +1456,8 @@ func (w *WorkerService) Shutdown() {
 	}
 	if peer != nil {
 		_ = peer.Close()
+	}
+	if onClose != nil {
+		onClose(w)
 	}
 }

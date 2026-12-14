@@ -199,7 +199,7 @@ func (p *PeerBus) Close() error {
 PushHalo receives a contiguous halo slab from an adjacent peer and signals any
 matching local waiter.
 */
-func (p *PeerBus) PushHalo(_ context.Context, call proto.PeerLink_pushHalo) error {
+func (p *PeerBus) PushHalo(ctx context.Context, call proto.PeerLink_pushHalo) error {
 	args := call.Args()
 	raw, err := args.Payload()
 	if err != nil {
@@ -212,7 +212,11 @@ func (p *PeerBus) PushHalo(_ context.Context, call proto.PeerLink_pushHalo) erro
 		tag:  args.Tag(),
 	}
 	ch := p.haloChan(key)
-	ch <- buf
+	select {
+	case ch <- buf:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 	res, err := call.AllocResults()
 	if err != nil {
 		return err
@@ -225,7 +229,7 @@ func (p *PeerBus) PushHalo(_ context.Context, call proto.PeerLink_pushHalo) erro
 PushParticles receives a migrating or boundary-ghost particle batch from an
 adjacent peer.
 */
-func (p *PeerBus) PushParticles(_ context.Context, call proto.PeerLink_pushParticles) error {
+func (p *PeerBus) PushParticles(ctx context.Context, call proto.PeerLink_pushParticles) error {
 	args := call.Args()
 	ps, err := args.Particles()
 	if err != nil {
@@ -237,7 +241,11 @@ func (p *PeerBus) PushParticles(_ context.Context, call proto.PeerLink_pushParti
 		tag:  args.Tag(),
 	}
 	ch := p.partChan(key)
-	ch <- st
+	select {
+	case ch <- st:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 	res, err := call.AllocResults()
 	if err != nil {
 		return err
@@ -265,10 +273,17 @@ func (p *PeerBus) waitHalo(ctx context.Context, key haloKey) ([]byte, error) {
 	select {
 	case data := <-ch:
 		p.mu.Lock()
-		delete(p.haloBox, key)
+		if cur, ok := p.haloBox[key]; ok && cur == ch {
+			delete(p.haloBox, key)
+		}
 		p.mu.Unlock()
 		return data, nil
 	case <-ctx.Done():
+		p.mu.Lock()
+		if cur, ok := p.haloBox[key]; ok && cur == ch && len(ch) == 0 {
+			delete(p.haloBox, key)
+		}
+		p.mu.Unlock()
 		return nil, ctx.Err()
 	}
 }
@@ -292,10 +307,17 @@ func (p *PeerBus) waitParticles(ctx context.Context, key partKey) (*sensorium.St
 	select {
 	case st := <-ch:
 		p.mu.Lock()
-		delete(p.partBox, key)
+		if cur, ok := p.partBox[key]; ok && cur == ch {
+			delete(p.partBox, key)
+		}
 		p.mu.Unlock()
 		return st, nil
 	case <-ctx.Done():
+		p.mu.Lock()
+		if cur, ok := p.partBox[key]; ok && cur == ch && len(ch) == 0 {
+			delete(p.partBox, key)
+		}
+		p.mu.Unlock()
 		return nil, ctx.Err()
 	}
 }

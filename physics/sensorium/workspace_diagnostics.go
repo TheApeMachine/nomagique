@@ -108,6 +108,11 @@ func (fluid *workspace) measureHealth() error {
 				h.VorticityRMS += vorticity * vorticity
 				h.VorticityMax = math.Max(h.VorticityMax, vorticity)
 				div := grad[0][0] + grad[1][1] + grad[2][2]
+				maxAxis := 0.0
+				for a := range 3 {
+					maxAxis = math.Max(maxAxis, math.Abs(float64(mom[3*j+a]))/r)
+				}
+				muEff := math.Min(d.Mu, r*(maxAxis+sound)*dx)
 				strain2, power := 0.0, 0.0
 				for a := range 3 {
 					h.Momentum[a] += float64(mom[3*j+a]) * vol
@@ -118,7 +123,7 @@ func (fluid *workspace) measureHealth() error {
 						if a == b {
 							dev -= div / 3
 						}
-						power += 2 * d.Mu * dev * dev
+						power += 2 * muEff * dev * dev
 					}
 				}
 				h.StrainRMS += strain2

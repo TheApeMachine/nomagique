@@ -140,37 +140,6 @@ extern "C"
 
     typedef struct
     {
-        uint32_t num_particles;
-        uint32_t num_cells;
-        uint32_t grid_x;
-        uint32_t grid_y;
-        uint32_t grid_z;
-        float grid_spacing;
-        float inv_grid_spacing;
-    } SortScatterParams;
-
-    typedef struct
-    {
-        uint32_t num_particles;
-        uint32_t grid_x;
-        uint32_t grid_y;
-        uint32_t grid_z;
-        float grid_spacing;
-        float inv_grid_spacing;
-        float dt;
-        float domain_x;
-        float domain_y;
-        float domain_z;
-        float gamma;
-        float R_specific;
-        float c_v;
-        float rho_min;
-        float p_min;
-        float gravity_enabled;
-    } PicGatherParams;
-
-    typedef struct
-    {
         uint32_t num_modes;
         uint32_t num_particles;
         uint32_t anchors_per_mode;
@@ -180,39 +149,6 @@ extern "C"
         float grid_spacing;
         float sigma; // thermal coherence length; zero is the uniform limit
     } ModeProjectParams;
-
-    typedef struct
-    {
-        uint32_t num_particles;
-        uint32_t grid_x;
-        uint32_t grid_y;
-        uint32_t grid_z;
-        float grid_spacing;
-        float inv_grid_spacing;
-        float dt;
-        float domain_x;
-        float domain_y;
-        float domain_z;
-        float hbar_eff;
-        float eps_denom;
-        float mass_min;
-    } PilotWaveParams;
-
-    typedef struct
-    {
-        uint32_t num_cells;
-        uint32_t grid_x;
-        uint32_t grid_y;
-        uint32_t grid_z;
-        float dx;
-        float dt;
-        float gamma;
-        float c_v;
-        float rho_min;
-        float p_min;
-        float mu;
-        float k_thermal;
-    } GasGridParams;
 
     // ----------------------------------------------------------------------------
     // Device Discovery & Lifecycle
@@ -229,6 +165,7 @@ extern "C"
     bool manifold_device_info(int32_t device, ManifoldDeviceInfo *out);
     ManifoldContext *manifold_create_context(const char *metallib_path);
     ManifoldContext *manifold_create_context_device(int32_t device, const char *metallib_path);
+    ManifoldContext *manifold_create_context_from_data(int32_t device, const void *bytes, uint64_t length);
     void manifold_destroy_context(ManifoldContext *ctx);
     void manifold_synchronize(ManifoldContext *ctx);
     bool manifold_synchronize_checked(ManifoldContext *ctx);
@@ -250,81 +187,9 @@ extern "C"
     // 1. Diagnostics & Memory Kernels
     // ----------------------------------------------------------------------------
     void manifold_clear_field(ManifoldContext *ctx, ManifoldBuffer *field);
-    void manifold_thermo_reduce_energy_stats(ManifoldContext *ctx, ManifoldBuffer *x, ManifoldBuffer *out_stats);
 
     // ----------------------------------------------------------------------------
-    // 2. PIC & Sort-Based Scatter Kernels
-    // ----------------------------------------------------------------------------
-    void manifold_scatter_compute_cell_idx(
-        ManifoldContext *ctx,
-        ManifoldBuffer *particle_pos,
-        ManifoldBuffer *particle_cell_idx,
-        int64_t gx, int64_t gy, int64_t gz,
-        float grid_spacing);
-
-    void manifold_scatter_count_cells(
-        ManifoldContext *ctx,
-        ManifoldBuffer *particle_cell_idx,
-        ManifoldBuffer *cell_counts,
-        int64_t gx, int64_t gy, int64_t gz,
-        float grid_spacing);
-
-    void manifold_scatter_reorder_particles(
-        ManifoldContext *ctx,
-        ManifoldBuffer *pos_in,
-        ManifoldBuffer *vel_in,
-        ManifoldBuffer *mass_in,
-        ManifoldBuffer *heat_in,
-        ManifoldBuffer *energy_in,
-        ManifoldBuffer *particle_cell_idx,
-        ManifoldBuffer *cell_starts,
-        ManifoldBuffer *cell_offsets,
-        ManifoldBuffer *pos_out,
-        ManifoldBuffer *vel_out,
-        ManifoldBuffer *mass_out,
-        ManifoldBuffer *heat_out,
-        ManifoldBuffer *energy_out,
-        ManifoldBuffer *sorted_original_idx,
-        int64_t gx, int64_t gy, int64_t gz,
-        float grid_spacing);
-
-    void manifold_scatter_sorted(
-        ManifoldContext *ctx,
-        ManifoldBuffer *pos,
-        ManifoldBuffer *vel,
-        ManifoldBuffer *mass,
-        ManifoldBuffer *heat,
-        ManifoldBuffer *energy,
-        ManifoldBuffer *rho_field,
-        ManifoldBuffer *mom_field,
-        ManifoldBuffer *E_field,
-        int64_t gx, int64_t gy, int64_t gz,
-        float grid_spacing);
-
-    void manifold_pic_gather_update_particles(
-        ManifoldContext *ctx,
-        ManifoldBuffer *pos_in,
-        ManifoldBuffer *mass,
-        ManifoldBuffer *pos_out,
-        ManifoldBuffer *vel_out,
-        ManifoldBuffer *heat_out,
-        ManifoldBuffer *rho_field,
-        ManifoldBuffer *mom_field,
-        ManifoldBuffer *E_field,
-        ManifoldBuffer *gravity_potential,
-        ManifoldBuffer *dbg_head,
-        ManifoldBuffer *dbg_words,
-        int64_t dbg_capacity,
-        int64_t gx, int64_t gy, int64_t gz,
-        float grid_spacing,
-        float dt,
-        float domain_x, float domain_y, float domain_z,
-        float gamma, float R_specific, float c_v,
-        float rho_min, float p_min,
-        float gravity_enabled);
-
-    // ----------------------------------------------------------------------------
-    // 3. Quantum Flow & Waves
+    // 2. Quantum Flow & Waves
     // ----------------------------------------------------------------------------
     void manifold_project_modes_to_spatial_psi(
         ManifoldContext *ctx,
@@ -339,49 +204,8 @@ extern "C"
         int64_t gx, int64_t gy, int64_t gz,
         float grid_spacing, float sigma);
 
-    void manifold_pic_gather_pilot_wave(
-        ManifoldContext *ctx,
-        ManifoldBuffer *pos_in,
-        ManifoldBuffer *mass,
-        ManifoldBuffer *pos_out,
-        ManifoldBuffer *vel_out,
-        ManifoldBuffer *psi_re,
-        ManifoldBuffer *psi_im,
-        int64_t num_particles,
-        int64_t gx, int64_t gy, int64_t gz,
-        float grid_spacing,
-        float dt,
-        float domain_x, float domain_y, float domain_z,
-        float hbar_eff, float eps_denom, float mass_min);
-
     // ----------------------------------------------------------------------------
-    // 4. Gas Dynamics (Eulerian RK2)
-    // ----------------------------------------------------------------------------
-    void manifold_gas_rk2_stage1(
-        ManifoldContext *ctx,
-        ManifoldBuffer *rho0, ManifoldBuffer *mom0, ManifoldBuffer *e0,
-        ManifoldBuffer *rho1, ManifoldBuffer *mom1, ManifoldBuffer *e1,
-        ManifoldBuffer *k1_rho, ManifoldBuffer *k1_mom, ManifoldBuffer *k1_e,
-        ManifoldBuffer *dbg_head, ManifoldBuffer *dbg_words,
-        int64_t dbg_capacity,
-        int64_t gx, int64_t gy, int64_t gz,
-        float dx, float dt, float gamma, float c_v,
-        float rho_min, float p_min, float mu, float k_thermal);
-
-    void manifold_gas_rk2_stage2(
-        ManifoldContext *ctx,
-        ManifoldBuffer *rho0, ManifoldBuffer *mom0, ManifoldBuffer *e0,
-        ManifoldBuffer *rho1, ManifoldBuffer *mom1, ManifoldBuffer *e1,
-        ManifoldBuffer *k1_rho, ManifoldBuffer *k1_mom, ManifoldBuffer *k1_e,
-        ManifoldBuffer *rho_out, ManifoldBuffer *mom_out, ManifoldBuffer *e_out,
-        ManifoldBuffer *dbg_head, ManifoldBuffer *dbg_words,
-        int64_t dbg_capacity,
-        int64_t gx, int64_t gy, int64_t gz,
-        float dx, float dt, float gamma, float c_v,
-        float rho_min, float p_min, float mu, float k_thermal);
-
-    // ----------------------------------------------------------------------------
-    // 5. Spatial Hash Grid Collisions
+    // 3. Spatial Hash Grid Collisions
     // ----------------------------------------------------------------------------
     void manifold_spatial_hash_assign(
         ManifoldContext *ctx,

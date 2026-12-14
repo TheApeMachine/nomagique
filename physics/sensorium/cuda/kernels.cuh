@@ -17,11 +17,7 @@ static_assert(sizeof(::SpectralModeParams) == 128);
 static_assert(sizeof(::GPEParams) == 44);
 static_assert(sizeof(::SpatialHashParams) == 36);
 static_assert(sizeof(::SpatialCollisionParams) == 60);
-static_assert(sizeof(::SortScatterParams) == 28);
-static_assert(sizeof(::PicGatherParams) == 64);
 static_assert(sizeof(::ModeProjectParams) == 32);
-static_assert(sizeof(::PilotWaveParams) == 52);
-static_assert(sizeof(::GasGridParams) == 48);
 
 struct SpectralBinParams {
     float omega_min;
@@ -48,18 +44,6 @@ using CoherenceBinParams = SpectralBinParams;
 static_assert(sizeof(CarrierAccumulators) == 32);
 static_assert(sizeof(TGCarrierAccum) == 24);
 static_assert(sizeof(SpectralBinParams) == 8);
-
-__global__ void reduce_float_stats_pass1(
-    const float* x,
-    float* group_stats,
-    uint  N
-);
-
-__global__ void reduce_float_stats_finalize(
-    const float* group_stats,
-    float* out_stats,
-    uint  num_groups
-);
 
 __global__ void clear_field(
     float* field,
@@ -162,101 +146,6 @@ __global__ void spatial_hash_collisions(
     SpatialCollisionParams  p
 );
 
-__global__ void scatter_compute_cell_idx(
-    const float* particle_pos,
-    uint* particle_cell_idx,
-    SortScatterParams  p
-);
-
-__global__ void scatter_count_cells(
-    const uint* particle_cell_idx,
-    unsigned* cell_counts,
-    SortScatterParams  p
-);
-
-
-
-__global__ void scatter_reorder_particles(
-    const float* particle_pos_in,
-    const float* particle_vel_in,
-    const float* particle_mass_in,
-    const float* particle_heat_in,
-    const float* particle_energy_in,
-    const uint* particle_cell_idx,
-    const uint* cell_starts,
-    unsigned* cell_offsets,
-    float* particle_pos_out,
-    float* particle_vel_out,
-    float* particle_mass_out,
-    float* particle_heat_out,
-    float* particle_energy_out,
-    uint* sorted_original_idx,
-    SortScatterParams  p
-);
-
-__global__ void scatter_sorted(
-    const float* particle_pos,
-    const float* particle_vel,
-    const float* particle_mass,
-    const float* particle_heat,
-    const float* particle_energy,
-    float* rho_field,
-    float* mom_field,
-    float* E_field,
-    SortScatterParams  p
-);
-
-__global__ void gas_rk2_stage1(
-    const float* rho0,
-    const float* mom0,
-    const float* e0,
-    float* rho1,
-    float* mom1,
-    float* e1,
-    float* k1_rho,
-    float* k1_mom,
-    float* k1_e,
-    GasGridParams  p,
-    unsigned* dbg_head,
-    uint* dbg_words,
-    uint  dbg_cap
-);
-
-__global__ void gas_rk2_stage2(
-    const float* rho0,
-    const float* mom0,
-    const float* e0,
-    const float* rho1,
-    const float* mom1,
-    const float* e1,
-    const float* k1_rho,
-    const float* k1_mom,
-    const float* k1_e,
-    float* rho_out,
-    float* mom_out,
-    float* e_out,
-    GasGridParams  p,
-    unsigned* dbg_head,
-    uint* dbg_words,
-    uint  dbg_cap
-);
-
-__global__ void pic_gather_update_particles(
-    const float* particle_pos_in,
-    const float* particle_mass,
-    float* particle_pos_out,
-    float* particle_vel_out,
-    float* particle_heat_out,
-    const float* rho_field,
-    const float* mom_field,
-    const float* E_field,
-    const float* gravity_potential,
-    PicGatherParams  p,
-    unsigned* dbg_head,
-    uint* dbg_words,
-    uint  dbg_cap
-);
-
 __global__ void project_modes_to_spatial_psi(
     const float* mode_psi_real,
     const float* mode_psi_imag,
@@ -266,16 +155,6 @@ __global__ void project_modes_to_spatial_psi(
     float* psi_re_field,
     float* psi_im_field,
     ModeProjectParams  p
-);
-
-__global__ void pic_gather_update_particles_pilot_wave(
-    const float* particle_pos_in,
-    const float* particle_mass,
-    float*       particle_pos_out,
-    float*       particle_vel_out,
-    const float* psi_re_field,
-    const float* psi_im_field,
-    PilotWaveParams  p
 );
 
 __global__ void coherence_accumulate_forces(

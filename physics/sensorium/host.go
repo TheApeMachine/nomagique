@@ -2,20 +2,17 @@ package sensorium
 
 import (
 	"fmt"
-	"runtime"
-	"sync/atomic"
+	"sync"
 
 	"github.com/theapemachine/errnie"
 )
-
-const manifoldWriterMask = 1 << 30
 
 /*
 Manifold is the original host: tokenize, merge a particle State, then
 thermo.step + wave.step.
 */
 type Manifold struct {
-	gate      atomic.Int64
+	mu        sync.RWMutex
 	work      *workspace
 	Tokenizer *Tokenizer
 	state     *State
@@ -27,37 +24,10 @@ type Manifold struct {
 	stepCount int
 }
 
-func (manifold *Manifold) rLock() {
-	for {
-		value := manifold.gate.Load()
-
-		if value >= 0 && manifold.gate.CompareAndSwap(value, value+1) {
-			return
-		}
-
-		runtime.Gosched()
-	}
-}
-
-func (manifold *Manifold) rUnlock() {
-	manifold.gate.Add(-1)
-}
-
-func (manifold *Manifold) lock() {
-	for {
-		value := manifold.gate.Load()
-
-		if value == 0 && manifold.gate.CompareAndSwap(0, -manifoldWriterMask) {
-			return
-		}
-
-		runtime.Gosched()
-	}
-}
-
-func (manifold *Manifold) unlock() {
-	manifold.gate.Add(manifoldWriterMask)
-}
+func (manifold *Manifold) rLock()   { manifold.mu.RLock() }
+func (manifold *Manifold) rUnlock() { manifold.mu.RUnlock() }
+func (manifold *Manifold) lock()    { manifold.mu.Lock() }
+func (manifold *Manifold) unlock()  { manifold.mu.Unlock() }
 
 func NewManifold(gridX, gridY, gridZ int, datasets ...Dataset) *Manifold {
 	tokenizer, err := NewTokenizer(gridX, gridY, gridZ, 64, datasets...)

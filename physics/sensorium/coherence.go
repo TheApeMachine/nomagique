@@ -7,11 +7,34 @@ import (
 )
 
 /*
+spectralHeadBank parameterizes the multi-timescale spectral head bank so every
+head integrates the same physical phase gauge with log-spaced effective mass
+and energy damping spanning fast transient to slow inertial timescales.
+*/
+type spectralHeadBank struct{}
+
+func (b spectralHeadBank) scaleFactor(head int) float64 {
+	if spectralHeads <= 1 {
+		return 1
+	}
+	return 0.25 * math.Pow(16, float64(head)/float64(spectralHeads-1))
+}
+
+func (b spectralHeadBank) massEff(head int, base float64) float64 {
+	return base * b.scaleFactor(head)
+}
+
+func (b spectralHeadBank) energyDecay(head int, base float64) float64 {
+	return base * b.scaleFactor(head)
+}
+
+/*
 coherenceBatch owns per-head GPU scratch buffers and reusable CPU slices so
 multi-head coherence integration runs in a single batched command stream
 without intermediate synchronizations or heap allocations.
 */
 type coherenceBatch struct {
+	heads       spectralHeadBank
 	accums      [spectralHeads]*Buffer
 	waveLedger  [spectralHeads]*Buffer
 	oldRe       [spectralHeads]*Buffer
@@ -19,7 +42,6 @@ type coherenceBatch struct {
 	occupation  [spectralHeads]*Buffer
 	occStatus   [spectralHeads]*Buffer
 	potStatus   *Buffer
-	headPhase   [spectralHeads]*Buffer
 	headHeat    [spectralHeads]*Buffer
 	forceStatus [spectralHeads]*Buffer
 
@@ -77,10 +99,8 @@ func (b *coherenceBatch) allocateParticles(fluid *workspace, capacity int) {
 	}
 	p := uint64(capacity)
 	for head := range spectralHeads {
-		b.headPhase[head] = fluid.gpu(p * 4)
 		b.headHeat[head] = fluid.gpu(p * 4)
 		b.forceStatus[head] = fluid.gpu(p * 4)
-		b.headPhase[head].Zero()
 		b.headHeat[head].Zero()
 		b.forceStatus[head].Zero()
 	}
@@ -91,12 +111,11 @@ func (b *coherenceBatch) allocateParticles(fluid *workspace, capacity int) {
 
 func (b *coherenceBatch) closeParticles() {
 	for head := range spectralHeads {
-		for _, buf := range []*Buffer{b.headPhase[head], b.headHeat[head], b.forceStatus[head]} {
+		for _, buf := range []*Buffer{b.headHeat[head], b.forceStatus[head]} {
 			if buf != nil {
 				buf.Close()
 			}
 		}
-		b.headPhase[head] = nil
 		b.headHeat[head] = nil
 		b.forceStatus[head] = nil
 	}
@@ -230,13 +249,14 @@ func (b *coherenceBatch) accountHead(fluid *workspace, head, modes int, specPot,
 	dw := fluid.domain.binWidth()
 	hbar := fluid.physics.Units.Hbar
 	gInt := fluid.rates.gInteraction
+	headMass := b.heads.massEff(head, massEff)
 
 	oldPotential := fluid.previousPotential[head*modes : (head+1)*modes]
-	oldH, err := spectralGeometryEnergy(oldRe, oldIm, oldPotential, metric, dw, hbar, massEff, gInt, 0)
+	oldH, err := spectralGeometryEnergy(oldRe, oldIm, oldPotential, metric, dw, hbar, headMass, gInt, 0)
 	if err != nil {
 		return err
 	}
-	currentH, err := spectralGeometryEnergy(oldRe, oldIm, potential, metric, dw, hbar, massEff, gInt, 0)
+	currentH, err := spectralGeometryEnergy(oldRe, oldIm, potential, metric, dw, hbar, headMass, gInt, 0)
 	if err != nil {
 		return err
 	}
@@ -248,13 +268,13 @@ func (b *coherenceBatch) accountHead(fluid *workspace, head, modes int, specPot,
 			re[i] = ledger[6*i+2*stage]
 			im[i] = ledger[6*i+2*stage+1]
 		}
-		stages[stage], err = spectralGeometryEnergy(re, im, potential, metric, dw, hbar, massEff, gInt, 0)
+		stages[stage], err = spectralGeometryEnergy(re, im, potential, metric, dw, hbar, headMass, gInt, 0)
 		if err != nil {
 			return &CoupledStepError{"GPE stage ledger", stage, true, err.Error()}
 		}
 	}
 
-	referenceH, err := spectralGeometryEnergy(oldRe, oldIm, b.refPotential[:modes], metric, dw, hbar, massEff, gInt, 0)
+	referenceH, err := spectralGeometryEnergy(oldRe, oldIm, b.refPotential[:modes], metric, dw, hbar, headMass, gInt, 0)
 	if err != nil {
 		return err
 	}
@@ -340,21 +360,20 @@ func (b *coherenceBatch) step(fluid *workspace) error {
 	}
 
 	for head := range spectralHeads {
-		offset := float64(head) * (2 * math.Pi) / float64(spectralHeads)
 		b.accums[head].Zero()
 		headHeat := b.headHeat[head].Float32Slice()
-		headPhase := b.headPhase[head].Float32Slice()
 		for particle := range n {
 			headHeat[particle] = originalHeat[particle] * budget
-			headPhase[particle] = float32(wrapPhase(float64(phase[particle]) + offset))
 		}
 		copy(b.oldRe[head].Float32Slice()[:modes], fluid.psiRealHeads[head].Float32Slice()[:modes])
 		copy(b.oldIm[head].Float32Slice()[:modes], fluid.psiImagHeads[head].Float32Slice()[:modes])
 	}
 
 	for head := range spectralHeads {
+		headMass := b.heads.massEff(head, massEff)
+		headDecay := b.heads.energyDecay(head, fluid.rates.energyDecay)
 		fluid.engine.CoherenceAccumulateForces(
-			b.headPhase[head], fluid.omega, fluid.couplingAmp, fluid.pos,
+			fluid.phase, fluid.omega, fluid.couplingAmp, fluid.pos,
 			fluid.omegaLattice, fluid.gateWidth, fluid.anchorIdx, fluid.anchorWeight,
 			b.accums[head], fluid.binStarts, fluid.binnedIdx, fluid.binParams,
 			modes,
@@ -369,7 +388,7 @@ func (b *coherenceBatch) step(fluid *workspace) error {
 		)
 
 		fluid.engine.CoherenceGPEStepWithLedger(
-			b.headPhase[head], fluid.omega, fluid.couplingAmp,
+			fluid.phase, fluid.omega, fluid.couplingAmp,
 			fluid.psiRealHeads[head], fluid.psiImagHeads[head],
 			fluid.omegaLattice, fluid.gateWidth,
 			fluid.kineticReal, fluid.kineticImag,
@@ -378,9 +397,9 @@ func (b *coherenceBatch) step(fluid *workspace) error {
 			fluid.spectralPotential, fluid.spectralMetric, b.waveLedger[head],
 			n, modes,
 			dt,
-			float32(fluid.physics.Units.Hbar), float32(massEff),
+			float32(fluid.physics.Units.Hbar), float32(headMass),
 			float32(fluid.rates.gInteraction),
-			float32(fluid.rates.energyDecay),
+			float32(headDecay),
 			0,
 			float32(fluid.domain.invDomega2()),
 			fluid.rngSeed+uint32(2*head),

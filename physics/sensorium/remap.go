@@ -239,7 +239,7 @@ func (r *slabRemap) samplePhi(slab *Slab) ([]float32, error) {
 		return nil, nil
 	}
 	slab.allocateLocalPos(n)
-	slab.mapLocalPos(slab.posOut.Float32Slice()[:3*n], slab.posLocal.Float32Slice()[:3*n], n)
+	slab.mapLocalPosAllowGhost(slab.posOut.Float32Slice()[:3*n], slab.posLocal.Float32Slice()[:3*n], n)
 	if err := slab.engine.GravityRemapPhiSample(
 		slab.posLocal, slab.poisson.phiPrior, slab.poisson.phiPadded, r.atParticleLocal,
 		slab.particleStatus, n, slab.paddedHydroParams(1),

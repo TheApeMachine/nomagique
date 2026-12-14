@@ -60,6 +60,7 @@ type PhaseSummary struct {
 }
 
 type slabCoherence struct {
+	heads       spectralHeadBank
 	accums      [spectralHeads]*Buffer
 	waveLedger  [spectralHeads]*Buffer
 	oldRe       [spectralHeads]*Buffer
@@ -83,7 +84,6 @@ type slabCoherence struct {
 	augForce   *Buffer
 	augFStatus *Buffer
 	augLedger  *Buffer
-	headPhase  [spectralHeads]*Buffer
 	headHeat   [spectralHeads]*Buffer
 	headFStat  [spectralHeads]*Buffer
 
@@ -164,7 +164,6 @@ func (w *slabCoherence) ensureAugmented(slab *Slab, need int) {
 	w.augFStatus = slab.gpu(u * 4)
 	w.augLedger = slab.gpu(u * 24)
 	for head := range spectralHeads {
-		w.headPhase[head] = slab.gpu(u * 4)
 		w.headHeat[head] = slab.gpu(u * 4)
 		w.headFStat[head] = slab.gpu(u * 4)
 	}
@@ -190,12 +189,11 @@ func (w *slabCoherence) closeAugmented() {
 	w.augFStatus = nil
 	w.augLedger = nil
 	for head := range spectralHeads {
-		for _, b := range []*Buffer{w.headPhase[head], w.headHeat[head], w.headFStat[head]} {
+		for _, b := range []*Buffer{w.headHeat[head], w.headFStat[head]} {
 			if b != nil {
 				b.Close()
 			}
 		}
-		w.headPhase[head] = nil
 		w.headHeat[head] = nil
 		w.headFStat[head] = nil
 	}
@@ -387,18 +385,14 @@ func (w *slabCoherence) accumulate(slab *Slab, dt float32, globalSigma float64, 
 	gateMin := float32(slab.domain.linewidthMin())
 	gateMax := float32(slab.domain.linewidthMax())
 	for head := range spectralHeads {
-		offset := float64(head) * (2 * math.Pi) / float64(spectralHeads)
 		w.accums[head].Zero()
 		hh := w.headHeat[head].Float32Slice()[:nAug]
-		hp := w.headPhase[head].Float32Slice()[:nAug]
 		clear(hh[n:nAug])
-		clear(hp[n:nAug])
 		for p := range n {
 			hh[p] = originalHeat[p] * budget
-			hp[p] = float32(wrapPhase(float64(phaseSrc[p]) + offset))
 		}
 		slab.engine.CoherenceAccumulateForces(
-			w.headPhase[head], w.augOmega, w.augAmp, w.augPos,
+			w.augPhase, w.augOmega, w.augAmp, w.augPos,
 			slab.omegaLattice, slab.gateWidth, w.anchorIdx, w.anchorW,
 			w.accums[head], slab.binStarts, slab.binnedIdx, slab.binParams,
 			modes, w.headHeat[head], nAug, slab.numCarriers, modes,
@@ -426,12 +420,14 @@ func (w *slabCoherence) gpeAndReciprocal(slab *Slab, dt float32, globalWords []u
 
 	w.ensureAugmented(slab, nAug)
 	for head := range spectralHeads {
+		headMass := w.heads.massEff(head, massEff)
+		headDecay := w.heads.energyDecay(head, slab.rates.energyDecay)
 		copy(w.accums[head].UInt32Slice()[:wordsPerHead], globalWords[head*wordsPerHead:(head+1)*wordsPerHead])
 		copy(w.oldRe[head].Float32Slice()[:modes], slab.psiRealHeads[head].Float32Slice()[:modes])
 		copy(w.oldIm[head].Float32Slice()[:modes], slab.psiImagHeads[head].Float32Slice()[:modes])
 
 		slab.engine.CoherenceGPEStepWithLedger(
-			w.headPhase[head], w.augOmega, w.augAmp,
+			w.augPhase, w.augOmega, w.augAmp,
 			slab.psiRealHeads[head], slab.psiImagHeads[head],
 			slab.omegaLattice, slab.gateWidth,
 			slab.kineticReal, slab.kineticImag,
@@ -439,8 +435,8 @@ func (w *slabCoherence) gpeAndReciprocal(slab *Slab, dt float32, globalWords []u
 			slab.numCarriers, w.augPos,
 			slab.spectralPotential, slab.spectralMetric, w.waveLedger[head],
 			nAug, modes, dt,
-			float32(slab.physics.Units.Hbar), float32(massEff),
-			float32(slab.rates.gInteraction), float32(slab.rates.energyDecay), 0,
+			float32(slab.physics.Units.Hbar), float32(headMass),
+			float32(slab.rates.gInteraction), float32(headDecay), 0,
 			float32(slab.domain.invDomega2()), rngSeed+uint32(2*head), anchorEps, 0,
 			float32(slab.rates.metabolicRate), gateMin, gateMax, 0, float32(globalSigma),
 		)
@@ -575,6 +571,8 @@ func (w *slabCoherence) commit(slab *Slab, dt float32, globalPot, globalReaction
 		if err := w.accountPhase(slab); err != nil {
 			return err
 		}
+	} else {
+		slab.lastPhaseRate = 0
 	}
 
 	slab.stability.invalidate()
@@ -626,13 +624,14 @@ func (w *slabCoherence) accountHead(slab *Slab, head, modes int, specPot, metric
 	dw := slab.domain.binWidth()
 	hbar := slab.physics.Units.Hbar
 	gInt := slab.rates.gInteraction
+	headMass := w.heads.massEff(head, massEff)
 
 	oldPotential := slab.previousPotential[head*modes : (head+1)*modes]
-	oldH, err := spectralGeometryEnergy(oldRe, oldIm, oldPotential, metric, dw, hbar, massEff, gInt, 0)
+	oldH, err := spectralGeometryEnergy(oldRe, oldIm, oldPotential, metric, dw, hbar, headMass, gInt, 0)
 	if err != nil {
 		return err
 	}
-	currentH, err := spectralGeometryEnergy(oldRe, oldIm, potential, metric, dw, hbar, massEff, gInt, 0)
+	currentH, err := spectralGeometryEnergy(oldRe, oldIm, potential, metric, dw, hbar, headMass, gInt, 0)
 	if err != nil {
 		return err
 	}
@@ -644,13 +643,13 @@ func (w *slabCoherence) accountHead(slab *Slab, head, modes int, specPot, metric
 			re[i] = ledger[6*i+2*stage]
 			im[i] = ledger[6*i+2*stage+1]
 		}
-		stages[stage], err = spectralGeometryEnergy(re, im, potential, metric, dw, hbar, massEff, gInt, 0)
+		stages[stage], err = spectralGeometryEnergy(re, im, potential, metric, dw, hbar, headMass, gInt, 0)
 		if err != nil {
 			return &CoupledStepError{"GPE stage ledger", stage, true, err.Error()}
 		}
 	}
 
-	referenceH, err := spectralGeometryEnergy(oldRe, oldIm, w.refPotential[:modes], metric, dw, hbar, massEff, gInt, 0)
+	referenceH, err := spectralGeometryEnergy(oldRe, oldIm, w.refPotential[:modes], metric, dw, hbar, headMass, gInt, 0)
 	if err != nil {
 		return err
 	}

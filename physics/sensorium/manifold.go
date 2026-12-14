@@ -53,6 +53,46 @@ func NewEngine(metallibPath string, gx, gy, gz int, spacing float32) (*Engine, e
 	return e, nil
 }
 
+func newEngineFromData(deviceID int, data []byte, gx, gy, gz int, spacing float32) (*Engine, error) {
+	if len(data) == 0 {
+		return nil, fmt.Errorf("manifold: empty metallib data")
+	}
+	ctx := C.manifold_create_context_from_data(C.int32_t(deviceID), unsafe.Pointer(&data[0]), C.uint64_t(len(data)))
+	runtime.KeepAlive(data)
+	if ctx == nil {
+		return nil, fmt.Errorf("manifold: failed to initialize Metal context from embedded data on device %d", deviceID)
+	}
+	e := &Engine{
+		ctx:      ctx,
+		GridSize: [3]int{gx, gy, gz},
+		Spacing:  spacing,
+	}
+	runtime.SetFinalizer(e, func(obj *Engine) {
+		obj.Close()
+	})
+	return e, nil
+}
+
+// Err reports runtime/launch failures from the underlying Metal context.
+func (e *Engine) Err() error {
+	if e == nil || e.ctx == nil {
+		return fmt.Errorf("sensorium: Metal engine is closed")
+	}
+	msg := C.manifold_last_error(e.ctx)
+	var err error
+	if msg != nil && *(*byte)(unsafe.Pointer(msg)) != 0 {
+		err = fmt.Errorf("sensorium Metal: %s", C.GoString(msg))
+	}
+	runtime.KeepAlive(e)
+	return err
+}
+
+func (e *Engine) check() {
+	if err := e.Err(); err != nil {
+		panic(err)
+	}
+}
+
 func (e *Engine) Close() {
 	if e == nil || e.ctx == nil {
 		return
@@ -77,13 +117,20 @@ func (e *Engine) Synchronize() {
 // Unified Memory Buffer Wrappers (Zero-Copy)
 // ----------------------------------------------------------------------------
 type Buffer struct {
-	cBuf *C.ManifoldBuffer
-	size uint64
+	cBuf  *C.ManifoldBuffer
+	size  uint64
+	owner *Engine
 }
 
 func (e *Engine) NewBuffer(bytes uint64, initialData unsafe.Pointer) *Buffer {
+	e.check()
 	cBuf := C.manifold_create_buffer(e.ctx, C.uint64_t(bytes), initialData)
-	b := &Buffer{cBuf: cBuf, size: bytes}
+	runtime.KeepAlive(e)
+	if cBuf == nil {
+		e.check()
+		panic("sensorium: Metal buffer allocation failed")
+	}
+	b := &Buffer{cBuf: cBuf, size: bytes, owner: e}
 	runtime.SetFinalizer(b, func(obj *Buffer) {
 		obj.Close()
 	})
@@ -99,6 +146,7 @@ func (b *Buffer) Close() {
 	C.manifold_destroy_buffer(b.cBuf)
 	b.cBuf = nil
 	b.size = 0
+	b.owner = nil
 }
 
 func (b *Buffer) Adopt() {
@@ -109,103 +157,76 @@ func (b *Buffer) Adopt() {
 	runtime.SetFinalizer(b, nil)
 }
 
-func (b *Buffer) Zero() {
-	if b == nil || b.cBuf == nil {
-		return
+func (b *Buffer) pointer() unsafe.Pointer {
+	if b == nil || b.cBuf == nil || b.owner == nil || b.owner.ctx == nil {
+		return nil
 	}
+	ptr := C.manifold_get_buffer_pointer(b.cBuf)
+	if ptr == nil {
+		b.owner.check()
+	}
+	return ptr
+}
 
-	pointer := C.manifold_get_buffer_pointer(b.cBuf)
-
+func (b *Buffer) Zero() {
+	pointer := b.pointer()
 	if pointer == nil {
 		return
 	}
-
 	C.memset(pointer, 0, C.size_t(b.size))
+	runtime.KeepAlive(b)
 }
 
 func (b *Buffer) Float32Slice() []float32 {
-	ptr := C.manifold_get_buffer_pointer(b.cBuf)
+	ptr := b.pointer()
 	if ptr == nil {
 		return nil
 	}
-	return unsafe.Slice((*float32)(ptr), b.size/4)
+	view := unsafe.Slice((*float32)(ptr), b.size/4)
+	runtime.KeepAlive(b)
+	return view
 }
 
 func (b *Buffer) Int32Slice() []int32 {
-	ptr := C.manifold_get_buffer_pointer(b.cBuf)
+	ptr := b.pointer()
 	if ptr == nil {
 		return nil
 	}
-	return unsafe.Slice((*int32)(ptr), b.size/4)
+	view := unsafe.Slice((*int32)(ptr), b.size/4)
+	runtime.KeepAlive(b)
+	return view
 }
 
 func (b *Buffer) UInt32Slice() []uint32 {
-	ptr := C.manifold_get_buffer_pointer(b.cBuf)
+	ptr := b.pointer()
 	if ptr == nil {
 		return nil
 	}
-	return unsafe.Slice((*uint32)(ptr), b.size/4)
+	view := unsafe.Slice((*uint32)(ptr), b.size/4)
+	runtime.KeepAlive(b)
+	return view
 }
 
 // ----------------------------------------------------------------------------
 // 1. Diagnostics & Field Operations
 // ----------------------------------------------------------------------------
 func (e *Engine) ClearField(field *Buffer) {
+	e.check()
 	C.manifold_clear_field(e.ctx, field.cBuf)
-}
-
-func (e *Engine) ReduceEnergyStats(x, outStats *Buffer) {
-	C.manifold_thermo_reduce_energy_stats(e.ctx, x.cBuf, outStats.cBuf)
-}
-
-// ----------------------------------------------------------------------------
-// 2. PIC & Sort-Based Scatter
-// ----------------------------------------------------------------------------
-func (e *Engine) ScatterSorted(
-	pos, vel, mass, heat, energy *Buffer,
-	rhoField, momField, eField *Buffer,
-	numParticles int,
-) {
-	C.manifold_scatter_sorted(
-		e.ctx,
-		pos.cBuf, vel.cBuf, mass.cBuf, heat.cBuf, energy.cBuf,
-		rhoField.cBuf, momField.cBuf, eField.cBuf,
-		C.int64_t(e.GridSize[0]), C.int64_t(e.GridSize[1]), C.int64_t(e.GridSize[2]),
-		C.float(e.Spacing),
-	)
-}
-
-func (e *Engine) PICGatherUpdate(
-	posIn, mass, posOut, velOut, heatOut *Buffer,
-	rhoField, momField, eField, gravityPot *Buffer,
-	dbgHead, dbgWords *Buffer, dbgCapacity int,
-	dt, gamma, rSpecific, cv, rhoMin, pMin, gravityEnabled float32,
-) {
-	domainX := float32(e.GridSize[0]) * e.Spacing
-	domainY := float32(e.GridSize[1]) * e.Spacing
-	domainZ := float32(e.GridSize[2]) * e.Spacing
-
-	C.manifold_pic_gather_update_particles(
-		e.ctx,
-		posIn.cBuf, mass.cBuf, posOut.cBuf, velOut.cBuf, heatOut.cBuf,
-		rhoField.cBuf, momField.cBuf, eField.cBuf, gravityPot.cBuf,
-		dbgHead.cBuf, dbgWords.cBuf, C.int64_t(dbgCapacity),
-		C.int64_t(e.GridSize[0]), C.int64_t(e.GridSize[1]), C.int64_t(e.GridSize[2]),
-		C.float(e.Spacing), C.float(dt),
-		C.float(domainX), C.float(domainY), C.float(domainZ),
-		C.float(gamma), C.float(rSpecific), C.float(cv),
-		C.float(rhoMin), C.float(pMin), C.float(gravityEnabled),
-	)
+	e.check()
+	runtime.KeepAlive(field)
+	runtime.KeepAlive(e)
 }
 
 // ----------------------------------------------------------------------------
-// 3. Quantum Flow (Pilot-Wave)
+// 2. Quantum Flow (Pilot-Wave)
 // ----------------------------------------------------------------------------
 func (e *Engine) ProjectModesToSpatial(
 	modePsiReal, modePsiImag, modeAnchorIdx, modeAnchorWeight, particlePos *Buffer,
 	psiReField, psiImField *Buffer,
 	anchorsPerMode int, sigma float32,
 ) {
+	e.check()
 	C.manifold_project_modes_to_spatial_psi(
 		e.ctx,
 		modePsiReal.cBuf, modePsiImag.cBuf,
@@ -216,67 +237,19 @@ func (e *Engine) ProjectModesToSpatial(
 		C.int64_t(e.GridSize[0]), C.int64_t(e.GridSize[1]), C.int64_t(e.GridSize[2]),
 		C.float(e.Spacing), C.float(sigma),
 	)
-}
-
-func (e *Engine) PilotWaveGather(
-	posIn, mass, posOut, velOut, psiRe, psiIm *Buffer,
-	numParticles int, dt float32,
-	hbarEff, epsDenom, massMin float32,
-) {
-	domainX := float32(e.GridSize[0]) * e.Spacing
-	domainY := float32(e.GridSize[1]) * e.Spacing
-	domainZ := float32(e.GridSize[2]) * e.Spacing
-
-	C.manifold_pic_gather_pilot_wave(
-		e.ctx,
-		posIn.cBuf, mass.cBuf, posOut.cBuf, velOut.cBuf,
-		psiRe.cBuf, psiIm.cBuf,
-		C.int64_t(numParticles),
-		C.int64_t(e.GridSize[0]), C.int64_t(e.GridSize[1]), C.int64_t(e.GridSize[2]),
-		C.float(e.Spacing), C.float(dt),
-		C.float(domainX), C.float(domainY), C.float(domainZ),
-		C.float(hbarEff), C.float(epsDenom), C.float(massMin),
-	)
-}
-
-func (e *Engine) GasRK2Stage1(
-	rho0, mom0, e0, rho1, mom1, e1, k1Rho, k1Mom, k1E *Buffer,
-	dbgHead, dbgWords *Buffer, dbgCapacity int,
-	dt, gamma, cv, rhoMin, pMin, mu, kThermal float32,
-) {
-	C.manifold_gas_rk2_stage1(
-		e.ctx,
-		rho0.cBuf, mom0.cBuf, e0.cBuf,
-		rho1.cBuf, mom1.cBuf, e1.cBuf,
-		k1Rho.cBuf, k1Mom.cBuf, k1E.cBuf,
-		dbgHead.cBuf, dbgWords.cBuf, C.int64_t(dbgCapacity),
-		C.int64_t(e.GridSize[0]), C.int64_t(e.GridSize[1]), C.int64_t(e.GridSize[2]),
-		C.float(e.Spacing), C.float(dt), C.float(gamma), C.float(cv),
-		C.float(rhoMin), C.float(pMin), C.float(mu), C.float(kThermal),
-	)
-}
-
-func (e *Engine) GasRK2Stage2(
-	rho0, mom0, e0, rho1, mom1, e1, k1Rho, k1Mom, k1E *Buffer,
-	rhoOut, momOut, eOut *Buffer,
-	dbgHead, dbgWords *Buffer, dbgCapacity int,
-	dt, gamma, cv, rhoMin, pMin, mu, kThermal float32,
-) {
-	C.manifold_gas_rk2_stage2(
-		e.ctx,
-		rho0.cBuf, mom0.cBuf, e0.cBuf,
-		rho1.cBuf, mom1.cBuf, e1.cBuf,
-		k1Rho.cBuf, k1Mom.cBuf, k1E.cBuf,
-		rhoOut.cBuf, momOut.cBuf, eOut.cBuf,
-		dbgHead.cBuf, dbgWords.cBuf, C.int64_t(dbgCapacity),
-		C.int64_t(e.GridSize[0]), C.int64_t(e.GridSize[1]), C.int64_t(e.GridSize[2]),
-		C.float(e.Spacing), C.float(dt), C.float(gamma), C.float(cv),
-		C.float(rhoMin), C.float(pMin), C.float(mu), C.float(kThermal),
-	)
+	e.check()
+	runtime.KeepAlive(modePsiReal)
+	runtime.KeepAlive(modePsiImag)
+	runtime.KeepAlive(modeAnchorIdx)
+	runtime.KeepAlive(modeAnchorWeight)
+	runtime.KeepAlive(particlePos)
+	runtime.KeepAlive(psiReField)
+	runtime.KeepAlive(psiImField)
+	runtime.KeepAlive(e)
 }
 
 // ----------------------------------------------------------------------------
-// 5. Coherence Lattice & GPE Step
+// 3. Coherence Lattice & GPE Step
 // ----------------------------------------------------------------------------
 func (e *Engine) CoherenceGPEStep(
 	oscPhase, oscOmega, oscAmp *Buffer,
@@ -369,6 +342,7 @@ func (e *Engine) CoherenceGPEStepWithLedger(
 		ledger = waveLedger.cBuf
 	}
 
+	e.check()
 	C.manifold_coherence_gpe_step_geometry_ledger(
 		e.ctx,
 		oscPhase.cBuf, oscOmega.cBuf, oscAmp.cBuf,
@@ -379,6 +353,7 @@ func (e *Engine) CoherenceGPEStepWithLedger(
 		prm, gp, extra, metric, ledger,
 	)
 
+	e.check()
 	runtime.KeepAlive(oscPhase)
 	runtime.KeepAlive(oscOmega)
 	runtime.KeepAlive(oscAmp)
@@ -399,48 +374,6 @@ func (e *Engine) CoherenceGPEStepWithLedger(
 	runtime.KeepAlive(e)
 }
 
-func (e *Engine) ScatterComputeCellIdx(pos, cellIdx *Buffer) {
-	C.manifold_scatter_compute_cell_idx(
-		e.ctx,
-		pos.cBuf,
-		cellIdx.cBuf,
-		C.int64_t(e.GridSize[0]),
-		C.int64_t(e.GridSize[1]),
-		C.int64_t(e.GridSize[2]),
-		C.float(e.Spacing),
-	)
-}
-
-func (e *Engine) ScatterCountCells(cellIdx, cellCounts *Buffer) {
-	C.manifold_scatter_count_cells(
-		e.ctx,
-		cellIdx.cBuf,
-		cellCounts.cBuf,
-		C.int64_t(e.GridSize[0]),
-		C.int64_t(e.GridSize[1]),
-		C.int64_t(e.GridSize[2]),
-		C.float(e.Spacing),
-	)
-}
-
-func (e *Engine) ScatterReorderParticles(
-	posIn, velIn, massIn, heatIn, energyIn *Buffer,
-	cellIdx, cellStarts, cellOffsets *Buffer,
-	posOut, velOut, massOut, heatOut, energyOut, originalIdx *Buffer,
-) {
-	C.manifold_scatter_reorder_particles(
-		e.ctx,
-		posIn.cBuf, velIn.cBuf, massIn.cBuf, heatIn.cBuf, energyIn.cBuf,
-		cellIdx.cBuf, cellStarts.cBuf, cellOffsets.cBuf,
-		posOut.cBuf, velOut.cBuf, massOut.cBuf, heatOut.cBuf, energyOut.cBuf,
-		originalIdx.cBuf,
-		C.int64_t(e.GridSize[0]),
-		C.int64_t(e.GridSize[1]),
-		C.int64_t(e.GridSize[2]),
-		C.float(e.Spacing),
-	)
-}
-
 func (e *Engine) CoherenceAccumulateForces(
 	oscPhase, oscOmega, oscAmp, particlePos *Buffer,
 	carrierOmega, carrierGateWidth, carrierAnchorIdx, carrierAnchorWeight *Buffer,
@@ -457,6 +390,7 @@ func (e *Engine) CoherenceAccumulateForces(
 	domainY := float32(e.GridSize[1]) * e.Spacing
 	domainZ := float32(e.GridSize[2]) * e.Spacing
 
+	e.check()
 	C.manifold_coherence_accumulate_forces(
 		e.ctx,
 		oscPhase.cBuf, oscOmega.cBuf, oscAmp.cBuf, particlePos.cBuf,
@@ -476,6 +410,22 @@ func (e *Engine) CoherenceAccumulateForces(
 		C.float(domainX), C.float(domainY), C.float(domainZ),
 		C.float(spatialSigma),
 	)
+	e.check()
+	runtime.KeepAlive(oscPhase)
+	runtime.KeepAlive(oscOmega)
+	runtime.KeepAlive(oscAmp)
+	runtime.KeepAlive(particlePos)
+	runtime.KeepAlive(carrierOmega)
+	runtime.KeepAlive(carrierGateWidth)
+	runtime.KeepAlive(carrierAnchorIdx)
+	runtime.KeepAlive(carrierAnchorWeight)
+	runtime.KeepAlive(accums)
+	runtime.KeepAlive(binStarts)
+	runtime.KeepAlive(carrierBinnedIdx)
+	runtime.KeepAlive(binParams)
+	runtime.KeepAlive(particleHeat)
+	runtime.KeepAlive(numCarriersSnapshot)
+	runtime.KeepAlive(e)
 }
 
 func (e *Engine) CoherenceUpdateOscillatorPhases(
@@ -509,6 +459,7 @@ func (e *Engine) CoherenceUpdateOscillatorPhases(
 		metabolic_rate:        C.float(metabolicRate),
 	}
 
+	e.check()
 	C.manifold_coherence_update_oscillator_phases(
 		e.ctx,
 		oscPhase.cBuf, oscOmega.cBuf, oscAmp.cBuf,
@@ -520,6 +471,22 @@ func (e *Engine) CoherenceUpdateOscillatorPhases(
 		C.int64_t(numBins),
 		particlePos.cBuf,
 	)
+	e.check()
+	runtime.KeepAlive(oscPhase)
+	runtime.KeepAlive(oscOmega)
+	runtime.KeepAlive(oscAmp)
+	runtime.KeepAlive(carrierReal)
+	runtime.KeepAlive(carrierImag)
+	runtime.KeepAlive(carrierOmega)
+	runtime.KeepAlive(carrierGateWidth)
+	runtime.KeepAlive(carrierAnchorIdx)
+	runtime.KeepAlive(carrierAnchorWeight)
+	runtime.KeepAlive(numCarriersSnapshot)
+	runtime.KeepAlive(binStarts)
+	runtime.KeepAlive(carrierBinnedIdx)
+	runtime.KeepAlive(binParams)
+	runtime.KeepAlive(particlePos)
+	runtime.KeepAlive(e)
 }
 
 // ExclusiveScanU32 dispatches a complete hierarchical GPU scan. out has n+1 words.

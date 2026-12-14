@@ -3,7 +3,9 @@
 #include "physics_v2_types.h"
 
 /* One mathematical implementation, compiled by Metal, CUDA, and the CPU tests.
-   No floors, velocity caps, density replacement, or energy renormalization. */
+   Uses an explicit cell-Reynolds/Peclet transport limiter (mu_eff = min(mu, rho*alpha*dx),
+   bulk_eff = min(bulk, rho*alpha*dx), k_eff = min(k_thermal, rho*alpha*dx*cv)) without
+   density floors, velocity caps, or artificial energy renormalization. */
 #if defined(__METAL_VERSION__)
 #define MF_FN inline
 #define MF_PTR device

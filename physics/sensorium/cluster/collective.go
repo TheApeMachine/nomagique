@@ -607,14 +607,20 @@ func (c Collective) quantile(sorted []float64, q float64) float64 {
 	if len(sorted) == 0 {
 		return 0
 	}
-	idx := int(math.Floor(q * float64(len(sorted)-1)))
-	if idx < 0 {
-		idx = 0
+	position := q * float64(len(sorted)-1)
+	lo := int(math.Floor(position))
+	hi := int(math.Ceil(position))
+	if lo < 0 {
+		lo = 0
 	}
-	if idx >= len(sorted) {
-		idx = len(sorted) - 1
+	if hi >= len(sorted) {
+		hi = len(sorted) - 1
 	}
-	return sorted[idx]
+	if lo == hi {
+		return sorted[lo]
+	}
+	weight := position - float64(lo)
+	return sorted[lo]*(1-weight) + sorted[hi]*weight
 }
 
 func (c Collective) MergeHealthAndReading(

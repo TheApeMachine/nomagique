@@ -178,11 +178,49 @@ static bool runtime_ready(ManifoldContext *ctx,
   return true;
 }
 
+static NSArray<id<MTLDevice>> *capable_metal_devices() {
+  NSArray<id<MTLDevice>> *all = MTLCopyAllDevices();
+  NSMutableArray<id<MTLDevice>> *capable =
+      [NSMutableArray arrayWithCapacity:all.count];
+  for (id<MTLDevice> dev in all) {
+    if ([dev supportsFamily:MTLGPUFamilyApple8]) {
+      [capable addObject:dev];
+    }
+  }
+  return capable;
+}
+
 extern "C" {
 
-ManifoldContext *manifold_create_context(const char *metallib_path) {
-  id<MTLDevice> device = MTLCreateSystemDefaultDevice();
-  if (!device)
+int32_t manifold_device_count(void) {
+  @autoreleasepool {
+    return (int32_t)[capable_metal_devices() count];
+  }
+}
+
+bool manifold_device_info(int32_t device, ManifoldDeviceInfo *out) {
+  if (!out || device < 0)
+    return false;
+  @autoreleasepool {
+    NSArray<id<MTLDevice>> *devs = capable_metal_devices();
+    if ((NSUInteger)device >= devs.count)
+      return false;
+    id<MTLDevice> dev = devs[(NSUInteger)device];
+    std::memset(out, 0, sizeof(*out));
+    out->id = device;
+    const char *cname = [dev.name UTF8String];
+    if (cname) {
+      std::strncpy(out->name, cname, sizeof(out->name) - 1);
+    }
+    out->memory_bytes = (uint64_t)dev.recommendedMaxWorkingSetSize;
+    out->compute_units = (uint32_t)dev.maxThreadsPerThreadgroup.width;
+    return true;
+  }
+}
+
+static ManifoldContext *create_context_for_device(id<MTLDevice> device,
+                                                  const char *metallib_path) {
+  if (!device || !metallib_path)
     return nullptr;
   // Metal 4.1 language selection does not remove GPU-family restrictions.
   // This macOS backend uses native ulong device min/max (Apple8+) and float
@@ -211,6 +249,23 @@ ManifoldContext *manifold_create_context(const char *metallib_path) {
   ctx->current_command_buffer = nil;
   ctx->current_encoder = nil;
   return ctx;
+}
+
+ManifoldContext *manifold_create_context_device(int32_t device,
+                                                const char *metallib_path) {
+  if (device < 0 || !metallib_path)
+    return nullptr;
+  @autoreleasepool {
+    NSArray<id<MTLDevice>> *devs = capable_metal_devices();
+    if ((NSUInteger)device >= devs.count)
+      return nullptr;
+    return create_context_for_device(devs[(NSUInteger)device], metallib_path);
+  }
+}
+
+ManifoldContext *manifold_create_context(const char *metallib_path) {
+  return create_context_for_device(MTLCreateSystemDefaultDevice(),
+                                   metallib_path);
 }
 
 void manifold_destroy_context(ManifoldContext *ctx) {
@@ -1036,7 +1091,7 @@ void manifold_coherence_accumulate_forces(
   k.buffer_barrier();
 }
 
-void manifold_coherence_gpe_step_geometry(
+void manifold_coherence_gpe_step_geometry_ledger(
     ManifoldContext *ctx, ManifoldBuffer *osc_phase, ManifoldBuffer *osc_omega,
     ManifoldBuffer *osc_amp, ManifoldBuffer *carrier_real,
     ManifoldBuffer *carrier_imag, ManifoldBuffer *carrier_omega,
@@ -1045,7 +1100,7 @@ void manifold_coherence_gpe_step_geometry(
     ManifoldBuffer *carrier_anchor_weight, ManifoldBuffer *accums,
     ManifoldBuffer *num_carriers_snapshot, ManifoldBuffer *particle_pos,
     SpectralModeParams prm, GPEParams gp, ManifoldBuffer *extra_potential,
-    ManifoldBuffer *metric_volume) {
+    ManifoldBuffer *metric_volume, ManifoldBuffer *wave_ledger) {
   (void)osc_phase;
   (void)osc_omega;
   (void)osc_amp;
@@ -1077,6 +1132,22 @@ void manifold_coherence_gpe_step_geometry(
     ctx->fail("invalid FFT capacity or undersized state/work buffers");
     return;
   }
+  if (wave_ledger) {
+    if (!runtime_ready(ctx, {wave_ledger}) ||
+        wave_ledger->size_bytes < state_bytes * 6) {
+      ctx->fail("undersized wave ledger");
+      return;
+    }
+    ManifoldBuffer *aliased[] = {carrier_real,  carrier_imag,
+                                 kinetic_real,  kinetic_imag,
+                                 accums,        num_carriers_snapshot,
+                                 extra_potential, metric_volume};
+    for (auto b : aliased)
+      if (b && b->mtl_buffer == wave_ledger->mtl_buffer) {
+        ctx->fail("wave ledger aliases state/work");
+        return;
+      }
+  }
   uint32_t geometry_flags =
       (extra_potential ? 1u : 0u) | (metric_volume ? 2u : 0u);
   ManifoldBuffer *optional[] = {extra_potential, metric_volume};
@@ -1096,7 +1167,7 @@ void manifold_coherence_gpe_step_geometry(
           return;
         }
     }
-  if (geometry_flags) {
+  if (geometry_flags && (!wave_ledger || !ctx->current_command_buffer)) {
     if (!manifold_synchronize_checked(ctx))
       return;
     for (unsigned k = 0; k < 2; ++k)
@@ -1122,19 +1193,25 @@ void manifold_coherence_gpe_step_geometry(
         ctx->fail("FFT buffers must not alias");
         return;
       }
-  if (!ctx->wave_ledger || ctx->wave_ledger.length < state_bytes * 6) {
-    ctx->commit_and_wait();
-    if (!ctx->error.empty())
-      return;
-    ctx->wave_ledger =
-        [ctx->device newBufferWithLength:state_bytes * 6
-                                 options:MTLResourceStorageModeShared];
-    if (!ctx->wave_ledger) {
-      ctx->fail("allocate wave ledger");
-      return;
+  id<MTLBuffer> ledger_buf = nil;
+  if (wave_ledger) {
+    ledger_buf = wave_ledger->mtl_buffer;
+  } else {
+    if (!ctx->wave_ledger || ctx->wave_ledger.length < state_bytes * 6) {
+      ctx->commit_and_wait();
+      if (!ctx->error.empty())
+        return;
+      ctx->wave_ledger =
+          [ctx->device newBufferWithLength:state_bytes * 6
+                                   options:MTLResourceStorageModeShared];
+      if (!ctx->wave_ledger) {
+        ctx->fail("allocate wave ledger");
+        return;
+      }
     }
+    ctx->wave_ledger_modes = prm.max_carriers;
+    ledger_buf = ctx->wave_ledger;
   }
-  ctx->wave_ledger_modes = prm.max_carriers;
   NSUInteger shared_bytes = (bytes + 15) & ~NSUInteger(15);
   id<MTLComputePipelineState> fast =
       ctx->get_pipeline("coherence_gpe_fft_fused");
@@ -1159,7 +1236,7 @@ void manifold_coherence_gpe_step_geometry(
   k.set_buffer(kinetic_real, 6);
   k.set_buffer(kinetic_imag, 7);
   k.set_bytes(count, 8);
-  [ctx->current_encoder setBuffer:ctx->wave_ledger offset:0 atIndex:10];
+  [ctx->current_encoder setBuffer:ledger_buf offset:0 atIndex:10];
   // Always bind legal buffers. Flags prevent reads of these unused aliases.
   k.set_buffer(extra_potential ? extra_potential : carrier_real, 11);
   k.set_buffer(metric_volume ? metric_volume : carrier_real, 12);
@@ -1172,6 +1249,23 @@ void manifold_coherence_gpe_step_geometry(
       std::min<NSUInteger>(256, k.pso.maxTotalThreadsPerThreadgroup);
   k.dispatch_groups(1, threads);
   k.buffer_barrier();
+}
+
+void manifold_coherence_gpe_step_geometry(
+    ManifoldContext *ctx, ManifoldBuffer *osc_phase, ManifoldBuffer *osc_omega,
+    ManifoldBuffer *osc_amp, ManifoldBuffer *carrier_real,
+    ManifoldBuffer *carrier_imag, ManifoldBuffer *carrier_omega,
+    ManifoldBuffer *carrier_gate_width, ManifoldBuffer *kinetic_real,
+    ManifoldBuffer *kinetic_imag, ManifoldBuffer *carrier_anchor_idx,
+    ManifoldBuffer *carrier_anchor_weight, ManifoldBuffer *accums,
+    ManifoldBuffer *num_carriers_snapshot, ManifoldBuffer *particle_pos,
+    SpectralModeParams prm, GPEParams gp, ManifoldBuffer *extra_potential,
+    ManifoldBuffer *metric_volume) {
+  manifold_coherence_gpe_step_geometry_ledger(
+      ctx, osc_phase, osc_omega, osc_amp, carrier_real, carrier_imag,
+      carrier_omega, carrier_gate_width, kinetic_real, kinetic_imag,
+      carrier_anchor_idx, carrier_anchor_weight, accums, num_carriers_snapshot,
+      particle_pos, prm, gp, extra_potential, metric_volume, nullptr);
 }
 
 void manifold_coherence_gpe_step(

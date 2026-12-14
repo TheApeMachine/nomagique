@@ -128,6 +128,20 @@ func (engine *Engine) CoherenceGPEStep(
 	errnie.Error(errnie.Err(errnie.Internal, "sensorium: CoherenceGPEStep requires an initialized Darwin Metal engine", nil))
 }
 
+func (engine *Engine) CoherenceGPEStepWithLedger(
+	oscPhase, oscOmega, oscAmp *Buffer,
+	carrierReal, carrierImag, carrierOmega, carrierGateWidth *Buffer,
+	kineticReal, kineticImag *Buffer,
+	carrierAnchorIdx, carrierAnchorWeight, accums, numCarriersSnapshot, particlePos *Buffer,
+	extraPotential, metricVolume, waveLedger *Buffer,
+	numOsc, maxCarriers int,
+	dt, hbarEff, massEff, gInteraction, energyDecay, chemPot, invDomega2 float32,
+	rngSeed uint32, anchorEps, metricCoupling float32,
+	metabolicRate, gateWidthMin, gateWidthMax, offenderWeightFloor, spatialSigma float32,
+) {
+	errnie.Error(errnie.Err(errnie.Internal, "sensorium: CoherenceGPEStepWithLedger requires an initialized Darwin Metal engine", nil))
+}
+
 func (engine *Engine) ScatterComputeCellIdx(pos, cellIdx *Buffer) {
 	errnie.Error(errnie.Err(errnie.Internal, "sensorium: ScatterComputeCellIdx requires an initialized Darwin Metal engine", nil))
 }

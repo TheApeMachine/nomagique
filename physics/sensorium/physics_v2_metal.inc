@@ -156,6 +156,45 @@ kernel void mf_contact_diagnostics_v2(
     out[i]=r.result; status[i]=r.status;
 }
 
+kernel void mf_hydro_stage_slab_v2(
+    device const MFHydroStateV2* initial [[buffer(0)]],
+    device const MFHydroStateV2* stage [[buffer(1)]],
+    device const float* acceleration [[buffer(2)]],
+    device MFHydroStateV2* out [[buffer(3)]],
+    device unsigned* status [[buffer(4)]],
+    constant MFHydroParamsV2& p [[buffer(5)]],
+    constant unsigned& second [[buffer(6)]],
+    constant unsigned& cell_begin [[buffer(7)]],
+    constant unsigned& cell_end [[buffer(8)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    unsigned i=cell_begin+gid;
+    if(i>=cell_end || i>=p.n) return;
+    MFStepResult r=mf_hydro_stage(initial,stage,acceleration,i,p,second);
+    out[i]=r.state; status[i]=r.status;
+}
+
+kernel void mf_hydro_diagnostics_slab_v2(
+    device const MFHydroStateV2* in [[buffer(0)]],
+    device const float* acceleration [[buffer(1)]],
+    device MFHydroDiagnosticV2* out [[buffer(2)]],
+    device unsigned* status [[buffer(3)]],
+    constant MFHydroParamsV2& p [[buffer(4)]],
+    constant unsigned& cell_begin [[buffer(5)]],
+    constant unsigned& cell_end [[buffer(6)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    unsigned i=cell_begin+gid;
+    if(i>=cell_end || i>=p.n) return;
+    MFRhs rhs=mf_hydro_rhs(in,acceleration,i,p);
+    status[i]=rhs.status;
+    out[i]=mf_hydro_diagnostic(in,acceleration,i,p);
+    MFHydroDiagnosticV2 d=out[i];
+    if(!MF_FINITE(d.rate) || !MF_FINITE(d.kinetic_density) || !MF_FINITE(d.thermal_disagreement) ||
+       !MF_FINITE(d.speed) || !MF_FINITE(d.vorticity) || !MF_FINITE(d.gradient_frobenius) ||
+       !MF_FINITE(d.thermal_fraction) || !MF_FINITE(d.used_auxiliary)) status[i]=MF_PHYSICS_BAD_STATE;
+}
+
 kernel void mf_hydro_copy_v2(
     device const MFHydroStateV2* in [[buffer(0)]],
     device MFHydroStateV2* out [[buffer(1)]],

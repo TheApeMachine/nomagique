@@ -11,14 +11,27 @@ import (
 )
 
 const (
-	convictionMinPeers = 2
-	defaultSurgeGate   = 0.5
+	convictionMinPeers         = 2
+	defaultSurgeGate           = 0.35
+	defaultConvictionWindow    = 5 * time.Minute
+	defaultConvictionFreshness = 2 * time.Minute
+	convictionBuckets          = 60
 )
+
+/*
+ConvictionSampleConfig sets rolling horizon, peer freshness, and surge gate.
+*/
+type ConvictionSampleConfig struct {
+	Window         time.Duration
+	Freshness      time.Duration
+	SurgeThreshold float64
+}
 
 /*
 ConvictionSample turns symbol price streams into Conviction inputs.
 */
 type ConvictionSample struct {
+	config  ConvictionSampleConfig
 	symbols *sync.Map
 }
 
@@ -31,6 +44,14 @@ type ConvictionSampleInput struct {
 	At     time.Time
 }
 
+type convictionPoint struct {
+	at    time.Time
+	price float64
+}
+
+/*
+convictionSymbol holds per-symbol sampling state that feeds equation Measure and Map outputs into resonance features.
+*/
 type convictionSymbol struct {
 	mu      sync.Mutex
 	last    float64
@@ -38,13 +59,42 @@ type convictionSymbol struct {
 	change  float64
 	ready   bool
 	cadence time.Duration
+	points  []convictionPoint
 }
 
 /*
 NewConvictionSample returns a board-breadth conviction sampler.
 */
-func NewConvictionSample() *ConvictionSample {
-	return &ConvictionSample{symbols: &sync.Map{}}
+func NewConvictionSample(config ...ConvictionSampleConfig) *ConvictionSample {
+	return &ConvictionSample{
+		config:  convictionSampleConfig(config),
+		symbols: &sync.Map{},
+	}
+}
+
+func convictionSampleConfig(configs []ConvictionSampleConfig) ConvictionSampleConfig {
+	resolved := ConvictionSampleConfig{
+		Window:         defaultConvictionWindow,
+		Freshness:      defaultConvictionFreshness,
+		SurgeThreshold: defaultSurgeGate,
+	}
+
+	if len(configs) == 0 {
+		return resolved
+	}
+
+	cfg := configs[0]
+	if cfg.Window > 0 {
+		resolved.Window = cfg.Window
+	}
+	if cfg.Freshness > 0 {
+		resolved.Freshness = cfg.Freshness
+	}
+	if cfg.SurgeThreshold > 0 {
+		resolved.SurgeThreshold = math.Min(1, cfg.SurgeThreshold)
+	}
+
+	return resolved
 }
 
 /*
@@ -77,23 +127,38 @@ func (sample *ConvictionSample) Measure(
 		return equation.ConvictionInput{}, false, nil
 	}
 
-	if symbol.last > 0 {
-		symbol.change = math.Log(input.Price / symbol.last)
-		if !symbol.at.IsZero() {
-			symbol.cadence = input.At.Sub(symbol.at)
-		}
-		symbol.ready = true
+	if len(symbol.points) == 0 {
+		symbol.points = append(symbol.points, convictionPoint{at: input.At, price: input.Price})
+		symbol.last = input.Price
+		symbol.at = input.At
+		symbol.mu.Unlock()
+		return equation.ConvictionInput{}, false, nil
 	}
 
+	step := max(time.Second, sample.config.Window/convictionBuckets)
+	bucket := input.At.UnixNano() / int64(step)
+	lastIdx := len(symbol.points) - 1
+	lastBucket := symbol.points[lastIdx].at.UnixNano() / int64(step)
+
+	if lastIdx > 0 && bucket == lastBucket {
+		symbol.points[lastIdx] = convictionPoint{at: input.At, price: input.Price}
+	}
+	if lastIdx == 0 || bucket != lastBucket {
+		symbol.points = append(symbol.points, convictionPoint{at: input.At, price: input.Price})
+	}
+
+	cutoff := input.At.Add(-sample.config.Window)
+	for len(symbol.points) > 2 && !symbol.points[1].at.After(cutoff) {
+		symbol.points = symbol.points[1:]
+	}
+
+	symbol.change = math.Log(input.Price / symbol.points[0].price)
+	symbol.cadence = input.At.Sub(symbol.at)
+	symbol.ready = true
 	symbol.last = input.Price
 	symbol.at = input.At
 	change := symbol.change
-	ready := symbol.ready
 	symbol.mu.Unlock()
-
-	if !ready {
-		return equation.ConvictionInput{}, false, nil
-	}
 
 	stats, ok := sample.statistics()
 	if !ok {
@@ -101,20 +166,28 @@ func (sample *ConvictionSample) Measure(
 	}
 
 	return equation.ConvictionInput{
-		Breadth:        stats.breadth,
-		Change:         change,
-		SurgeThreshold: stats.surgeThreshold,
-		Leader:         stats.leader == input.Symbol && stats.leaderMagnitude > 0,
+		Breadth:         stats.breadth,
+		Change:          change,
+		SurgeThreshold:  stats.surgeThreshold,
+		ChangeThreshold: stats.changeThreshold,
+		Leader:          stats.leader == input.Symbol && stats.leaderMagnitude > 0,
 	}, true, nil
 }
 
+/*
+convictionStats holds per-symbol sampling state that feeds equation Measure and Map outputs into resonance features.
+*/
 type convictionStats struct {
 	leader          string
 	leaderMagnitude float64
 	breadth         float64
 	surgeThreshold  float64
+	changeThreshold float64
 }
 
+/*
+(…).statistics supports algorithm sampling that supplies equation inputs symm maps into runtime.Envelope.
+*/
 func (sample *ConvictionSample) statistics() (convictionStats, bool) {
 	type peer struct {
 		symbol  string
@@ -124,7 +197,6 @@ func (sample *ConvictionSample) statistics() (convictionStats, bool) {
 	}
 
 	peers := make([]peer, 0)
-	cadences := make([]float64, 0)
 	latest := time.Time{}
 
 	sample.symbols.Range(func(key, untyped any) bool {
@@ -138,10 +210,6 @@ func (sample *ConvictionSample) statistics() (convictionStats, bool) {
 
 		if state.at.After(latest) {
 			latest = state.at
-		}
-
-		if state.cadence > 0 {
-			cadences = append(cadences, float64(state.cadence))
 		}
 
 		peers = append(peers, peer{
@@ -158,16 +226,18 @@ func (sample *ConvictionSample) statistics() (convictionStats, bool) {
 		return convictionStats{}, false
 	}
 
-	freshness := time.Duration(0)
-	if medianCadence, ok := statistic.MedianOf(cadences); ok && medianCadence > 0 {
-		freshness = time.Duration(medianCadence)
-	}
-
 	alive := make([]peer, 0, len(peers))
 	for _, peer := range peers {
-		if freshness > 0 && latest.Sub(peer.at) > freshness {
+		limit := sample.config.Freshness
+
+		if peer.cadence > limit {
+			limit = peer.cadence
+		}
+
+		if latest.Sub(peer.at) > limit {
 			continue
 		}
+
 		alive = append(alive, peer)
 	}
 
@@ -175,7 +245,7 @@ func (sample *ConvictionSample) statistics() (convictionStats, bool) {
 		return convictionStats{}, false
 	}
 
-	stats := convictionStats{surgeThreshold: defaultSurgeGate}
+	stats := convictionStats{surgeThreshold: sample.config.SurgeThreshold}
 	advances, declines := 0, 0
 	magnitudes := make([]float64, 0, len(alive))
 
@@ -198,12 +268,15 @@ func (sample *ConvictionSample) statistics() (convictionStats, bool) {
 	stats.breadth = float64(advances-declines) / float64(len(alive))
 
 	if medianMagnitude, ok := statistic.MedianOf(magnitudes); ok && medianMagnitude > 0 {
-		stats.surgeThreshold = math.Min(1, math.Max(defaultSurgeGate*0.5, medianMagnitude))
+		stats.changeThreshold = medianMagnitude
 	}
 
 	return stats, true
 }
 
+/*
+(…).symbol supports algorithm sampling that supplies equation inputs symm maps into runtime.Envelope.
+*/
 func (sample *ConvictionSample) symbol(name string) *convictionSymbol {
 	if existing, ok := sample.symbols.Load(name); ok {
 		return existing.(*convictionSymbol)

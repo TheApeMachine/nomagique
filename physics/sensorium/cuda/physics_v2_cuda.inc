@@ -158,6 +158,45 @@ __global__ void mf_contact_diagnostics_v2(
     out[i]=r.result; status[i]=r.status;
 }
 
+__global__ void mf_hydro_stage_slab_v2(
+    const MFHydroStateV2* initial,
+    const MFHydroStateV2* stage,
+    const float* acceleration,
+    MFHydroStateV2* out,
+    unsigned* status,
+    MFHydroParamsV2 p,
+    unsigned second,
+    unsigned cell_begin,
+    unsigned cell_end
+) {
+    unsigned i=cell_begin+blockIdx.x*blockDim.x+threadIdx.x;
+
+    if(i>=cell_end || i>=p.n) return;
+    MFStepResult r=mf_hydro_stage(initial,stage,acceleration,i,p,second);
+    out[i]=r.state; status[i]=r.status;
+}
+
+__global__ void mf_hydro_diagnostics_slab_v2(
+    const MFHydroStateV2* in,
+    const float* acceleration,
+    MFHydroDiagnosticV2* out,
+    unsigned* status,
+    MFHydroParamsV2 p,
+    unsigned cell_begin,
+    unsigned cell_end
+) {
+    unsigned i=cell_begin+blockIdx.x*blockDim.x+threadIdx.x;
+
+    if(i>=cell_end || i>=p.n) return;
+    MFRhs rhs=mf_hydro_rhs(in,acceleration,i,p);
+    status[i]=rhs.status;
+    out[i]=mf_hydro_diagnostic(in,acceleration,i,p);
+    MFHydroDiagnosticV2 d=out[i];
+    if(!MF_FINITE(d.rate) || !MF_FINITE(d.kinetic_density) || !MF_FINITE(d.thermal_disagreement) ||
+       !MF_FINITE(d.speed) || !MF_FINITE(d.vorticity) || !MF_FINITE(d.gradient_frobenius) ||
+       !MF_FINITE(d.thermal_fraction) || !MF_FINITE(d.used_auxiliary)) status[i]=MF_PHYSICS_BAD_STATE;
+}
+
 __global__ void mf_hydro_copy_v2(
     const MFHydroStateV2* in,
     MFHydroStateV2* out,

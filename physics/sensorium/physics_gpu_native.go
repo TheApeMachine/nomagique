@@ -129,8 +129,185 @@ func (e *Engine) ReciprocalHead(x, prior, amp, omega, modeOmega, linewidth, indi
 	return e.coupledResult("reciprocal coherence", ok, flags, max(n, modes))
 }
 
+func (e *Engine) ReciprocalBatch(
+	x, prior, amp, omega, modeOmega, linewidth, indices, weights *Buffer,
+	oldRe, oldIm, ledgers, occupations []*Buffer,
+	force, potential *Buffer,
+	occFlags []*Buffer, potFlags *Buffer, forceFlags []*Buffer, summaryFlags *Buffer,
+	n, modes, anchors int, sigma, domega float32, p hydroParameters,
+) error {
+	heads := len(ledgers)
+	if heads == 0 || len(oldRe) != heads || len(oldIm) != heads || len(occupations) != heads || len(occFlags) != heads || len(forceFlags) != heads {
+		return fmt.Errorf("sensorium reciprocal coherence: mismatched head buffer slices")
+	}
+	var cOldRe, cOldIm, cLedgers, cOccupations, cOccFlags, cForceFlags []*C.ManifoldBuffer
+	if heads <= spectralHeads {
+		cOldRe = e.batch.oldRe[:heads]
+		cOldIm = e.batch.oldIm[:heads]
+		cLedgers = e.batch.ledgers[:heads]
+		cOccupations = e.batch.occupations[:heads]
+		cOccFlags = e.batch.occFlags[:heads]
+		cForceFlags = e.batch.forceFlags[:heads]
+	} else {
+		cOldRe = make([]*C.ManifoldBuffer, heads)
+		cOldIm = make([]*C.ManifoldBuffer, heads)
+		cLedgers = make([]*C.ManifoldBuffer, heads)
+		cOccupations = make([]*C.ManifoldBuffer, heads)
+		cOccFlags = make([]*C.ManifoldBuffer, heads)
+		cForceFlags = make([]*C.ManifoldBuffer, heads)
+	}
+	for h := range heads {
+		cOldRe[h] = oldRe[h].cBuf
+		cOldIm[h] = oldIm[h].cBuf
+		cLedgers[h] = ledgers[h].cBuf
+		cOccupations[h] = occupations[h].cBuf
+		cOccFlags[h] = occFlags[h].cBuf
+		cForceFlags[h] = forceFlags[h].cBuf
+	}
+	e.batch.hydro = cHydro(p)
+	ok := C.manifold_coherence_reciprocal_batch(
+		e.ctx,
+		x.cBuf, prior.cBuf, amp.cBuf, omega.cBuf, modeOmega.cBuf, linewidth.cBuf, indices.cBuf, weights.cBuf,
+		&cOldRe[0], &cOldIm[0], &cLedgers[0], &cOccupations[0],
+		force.cBuf, potential.cBuf,
+		&cOccFlags[0], potFlags.cBuf, &cForceFlags[0], summaryFlags.cBuf,
+		C.uint(heads), C.uint(n), C.uint(modes), C.uint(anchors), C.float(sigma), C.float(domega), &e.batch.hydro,
+	)
+	runtime.KeepAlive(x)
+	runtime.KeepAlive(prior)
+	runtime.KeepAlive(amp)
+	runtime.KeepAlive(omega)
+	runtime.KeepAlive(modeOmega)
+	runtime.KeepAlive(linewidth)
+	runtime.KeepAlive(indices)
+	runtime.KeepAlive(weights)
+	runtime.KeepAlive(oldRe)
+	runtime.KeepAlive(oldIm)
+	runtime.KeepAlive(ledgers)
+	runtime.KeepAlive(occupations)
+	runtime.KeepAlive(force)
+	runtime.KeepAlive(potential)
+	runtime.KeepAlive(occFlags)
+	runtime.KeepAlive(potFlags)
+	runtime.KeepAlive(forceFlags)
+	runtime.KeepAlive(summaryFlags)
+	return e.coupledResult("reciprocal coherence", ok, summaryFlags, max(n, modes))
+}
+
 func (e *Engine) PilotCheckedTime(x, m, prior, re0, im0, re1, im1, xo, guide, report, flags *Buffer, n int, p hydroParameters, hbar, tolerance, maxcells float32) error {
 	c := cHydro(p)
 	ok := C.manifold_pilot_checked_time(e.ctx, x.cBuf, m.cBuf, prior.cBuf, re0.cBuf, im0.cBuf, re1.cBuf, im1.cBuf, xo.cBuf, guide.cBuf, report.cBuf, flags.cBuf, C.uint(n), &c, C.float(hbar), C.float(tolerance), C.float(maxcells))
 	return e.coupledResult("space-time pilot", ok, flags, n)
+}
+
+func (e *Engine) HydroStageSlab(initial, stage, out, flags, g *Buffer, p hydroParameters, second, xBegin, xEnd int) error {
+	c := cHydro(p)
+	ok := C.manifold_hydro_stage_slab_v2(e.ctx, initial.cBuf, stage.cBuf, out.cBuf, flags.cBuf, g.cBuf, &c, C.uint(second), C.uint(xBegin), C.uint(xEnd))
+	return e.coupledResult("gas RK2 slab", ok, flags, int(p.N))
+}
+
+func (e *Engine) HydroRatesSlab(u, g, diag, flags *Buffer, p hydroParameters, xBegin, xEnd int) error {
+	c := cHydro(p)
+	ok := C.manifold_hydro_diagnostics_slab_v2(e.ctx, u.cBuf, g.cBuf, diag.cBuf, flags.cBuf, &c, C.uint(xBegin), C.uint(xEnd))
+	return e.coupledResult("gas diagnostics slab", ok, flags, int(p.N))
+}
+
+func (e *Engine) HydroBudgetSlab(initial, stage, out, flags *Buffer, p hydroParameters, xBegin, xEnd int) error {
+	c := cHydro(p)
+	ok := C.manifold_hydro_budget_slab(e.ctx, initial.cBuf, stage.cBuf, out.cBuf, flags.cBuf, &c, C.uint(xBegin), C.uint(xEnd))
+	return e.coupledResult("hydro work ledger slab", ok, flags, int(p.N))
+}
+
+func (e *Engine) GravityCompatibleSlab(initial, stage, state, phi0, phi1, kick, out, flags *Buffer, p hydroParameters, xBegin, xEnd int) error {
+	h := cHydro(p)
+	ok := C.manifold_gravity_compatible_slab(e.ctx, initial.cBuf, stage.cBuf, state.cBuf, phi0.cBuf, phi1.cBuf, kick.cBuf, out.cBuf, flags.cBuf, &h, C.uint(xBegin), C.uint(xEnd))
+	return e.coupledResult("compatible gravity work slab", ok, flags, int(p.N))
+}
+
+func (e *Engine) GravityKickSlab(u, g, flags *Buffer, p hydroParameters, xBegin, xEnd int) error {
+	c := cHydro(p)
+	ok := C.manifold_gravity_kick_slab(e.ctx, u.cBuf, g.cBuf, flags.cBuf, &c, C.uint(xBegin), C.uint(xEnd))
+	return e.coupledResult("gravity kick slab", ok, flags, int(p.N))
+}
+
+func (e *Engine) PoissonInitSlab(statePadded, spectrum, flags *Buffer, interior hydroParameters, G float32, halo int) error {
+	c := cHydro(interior)
+	ok := C.manifold_poisson_init_slab(e.ctx, statePadded.cBuf, spectrum.cBuf, flags.cBuf, &c, C.float(G), C.uint(halo))
+	return e.coupledResult("poisson init slab", ok, flags, int(interior.N))
+}
+
+func (e *Engine) PoissonAxis(spectrum, flags *Buffer, p hydroParameters, axis int, sign int) error {
+	c := cHydro(p)
+	ok := C.manifold_poisson_axis(e.ctx, spectrum.cBuf, flags.cBuf, &c, C.uint(axis), C.int(sign))
+	return e.coupledResult("poisson axis FFT", ok, flags, int(p.N))
+}
+
+func (e *Engine) PoissonSpectralPencils(spectrum, flags *Buffer, nxGlobal, nyGlobal, nzGlobal int, dx float32, yzBegin, yzCount int) error {
+	ok := C.manifold_poisson_spectral_pencils(e.ctx, spectrum.cBuf, flags.cBuf, C.uint(nxGlobal), C.uint(nyGlobal), C.uint(nzGlobal), C.float(dx), C.uint(yzBegin), C.uint(yzCount))
+	return e.coupledResult("poisson spectral pencils", ok, flags, nxGlobal*yzCount)
+}
+
+func (e *Engine) PoissonExportSlab(spectrum, phiPadded, flags *Buffer, interior hydroParameters, halo int) error {
+	c := cHydro(interior)
+	ok := C.manifold_poisson_export_slab(e.ctx, spectrum.cBuf, phiPadded.cBuf, flags.cBuf, &c, C.uint(halo))
+	return e.coupledResult("poisson export slab", ok, flags, int(interior.N))
+}
+
+func (e *Engine) PoissonGradSlab(phiPadded, accelPadded, flags *Buffer, padded hydroParameters, xBegin, xEnd int) error {
+	c := cHydro(padded)
+	ok := C.manifold_poisson_grad_slab(e.ctx, phiPadded.cBuf, accelPadded.cBuf, flags.cBuf, &c, C.uint(xBegin), C.uint(xEnd))
+	return e.coupledResult("poisson grad slab", ok, flags, int(padded.N))
+}
+
+func (e *Engine) ProjectModesSlab(modeRe, modeIm, anchorPos, anchorWeight, psiRe, psiIm *Buffer, anchorsPerMode, numModes, xOffset, nxLocal, nxGlobal, ny, nz, halo int, dx, sigma float32) error {
+	ok := C.manifold_project_modes_slab(e.ctx, modeRe.cBuf, modeIm.cBuf, anchorPos.cBuf, anchorWeight.cBuf, psiRe.cBuf, psiIm.cBuf, C.uint(anchorsPerMode), C.uint(numModes), C.uint(xOffset), C.uint(nxLocal), C.uint(nxGlobal), C.uint(ny), C.uint(nz), C.uint(halo), C.float(dx), C.float(sigma))
+	return e.coupledResult("project modes slab", ok, nil, 0)
+}
+
+func (e *Engine) RemapSlabRows(state, pos, cols, rows, cellFlags, active *Buffer, activeCount, np int, padded hydroParameters, xOffset, halo, nxGlobal int, width, massScale float32) error {
+	c := cHydro(padded)
+	ok := C.manifold_remap_slab_rows(e.ctx, state.cBuf, pos.cBuf, cols.cBuf, rows.cBuf, cellFlags.cBuf, active.cBuf, C.uint(activeCount), C.uint(np), &c, C.uint(xOffset), C.uint(halo), C.uint(nxGlobal), C.float(width), C.float(massScale))
+	return e.coupledResult("remap slab rows", ok, cellFlags, int(padded.N))
+}
+
+func (e *Engine) RemapSlabColPartial(state, pos, rows, partial, peakVel, flags, active *Buffer, activeCount, np int, padded hydroParameters, xOffset, halo, nxGlobal int, width, massScale float32) error {
+	c := cHydro(padded)
+	ok := C.manifold_remap_slab_col_partial(e.ctx, state.cBuf, pos.cBuf, rows.cBuf, partial.cBuf, peakVel.cBuf, flags.cBuf, active.cBuf, C.uint(activeCount), C.uint(np), &c, C.uint(xOffset), C.uint(halo), C.uint(nxGlobal), C.float(width), C.float(massScale))
+	return e.coupledResult("remap slab col partial", ok, flags, np)
+}
+
+func (e *Engine) RemapSlabResidual(state, pos, rows, cols, residual, cellFlags, active *Buffer, activeCount, np int, padded hydroParameters, xOffset, halo, nxGlobal int, width, massScale float32) (float32, error) {
+	c := cHydro(padded)
+	var worst C.float
+	ok := C.manifold_remap_slab_residual(e.ctx, state.cBuf, pos.cBuf, rows.cBuf, cols.cBuf, residual.cBuf, cellFlags.cBuf, active.cBuf, C.uint(activeCount), C.uint(np), &c, C.uint(xOffset), C.uint(halo), C.uint(nxGlobal), C.float(width), C.float(massScale), &worst)
+	if err := e.coupledResult("remap slab residual", ok, cellFlags, int(padded.N)); err != nil {
+		return 0, err
+	}
+	return float32(worst), nil
+}
+
+func (e *Engine) RemapSlabMoments1(state, pos, rows, lsGlobal, refVel, outMoments, flags, active *Buffer, activeCount, np int, padded hydroParameters, xOffset, halo, nxGlobal int, width, massScale float32) error {
+	c := cHydro(padded)
+	ok := C.manifold_remap_slab_moments1(e.ctx, state.cBuf, pos.cBuf, rows.cBuf, lsGlobal.cBuf, refVel.cBuf, outMoments.cBuf, flags.cBuf, active.cBuf, C.uint(activeCount), C.uint(np), &c, C.uint(xOffset), C.uint(halo), C.uint(nxGlobal), C.float(width), C.float(massScale))
+	return e.coupledResult("remap slab moments1", ok, flags, np)
+}
+
+func (e *Engine) RemapSlabMoments2(state, pos, rows, lsGlobal, refVel, deltaVel, phi0, phi1, atParticle, outVarWork, flags, active *Buffer, activeCount, np int, padded hydroParameters, xOffset, halo, nxGlobal int, width, massScale float32, gravityEnabled bool) error {
+	c := cHydro(padded)
+	var grav C.uint
+	var p0, p1, ap *C.ManifoldBuffer
+	if gravityEnabled {
+		grav = 1
+		p0, p1, ap = phi0.cBuf, phi1.cBuf, atParticle.cBuf
+	} else {
+		p0, p1, ap = pos.cBuf, pos.cBuf, pos.cBuf
+	}
+	ok := C.manifold_remap_slab_moments2(e.ctx, state.cBuf, pos.cBuf, rows.cBuf, lsGlobal.cBuf, refVel.cBuf, deltaVel.cBuf, p0, p1, ap, outVarWork.cBuf, flags.cBuf, active.cBuf, C.uint(activeCount), C.uint(np), &c, C.uint(xOffset), C.uint(halo), C.uint(nxGlobal), C.float(width), C.float(massScale), grav)
+	return e.coupledResult("remap slab moments2", ok, flags, np)
+}
+
+func (e *Engine) GravityRemapPhiSample(posLocal, phi0, phi1, atParticle, flags *Buffer, np int, padded hydroParameters) error {
+	c := cHydro(padded)
+	ok := C.manifold_gravity_remap_phi_sample(e.ctx, posLocal.cBuf, phi0.cBuf, phi1.cBuf, atParticle.cBuf, flags.cBuf, C.uint(np), &c)
+	return e.coupledResult("gravity remap phi sample", ok, flags, np)
 }

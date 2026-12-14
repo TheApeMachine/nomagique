@@ -16,16 +16,25 @@
 // columns sum to m_p.  Kernel exp(-periodic_distance^2/(2*sigma^2)) is a
 // NUMERICAL locality prior; sigma=width_cells*dx, not a physical force.
 // Log-domain Sinkhorn scaling never truncates support or floors density.
-MF_FN float mc_transport_cost(unsigned c,MF_PTR const float* x,unsigned i,
-                              MFHydroParamsV2 p,float width_cells) {
-    unsigned coord[3]={c/(p.ny*p.nz),(c/p.nz)%p.ny,c%p.nz};
-    unsigned dim[3]={p.nx,p.ny,p.nz};float s=0;
+MF_FN float mc_transport_cost_coord(unsigned cx,unsigned cy,unsigned cz,unsigned nx_global,
+                                      MF_PTR const float* x,unsigned i,MFHydroParamsV2 p,float width_cells) {
+    unsigned coord[3]={cx,cy,cz};
+    unsigned dim[3]={nx_global,p.ny,p.nz};float s=0;
     for(unsigned a=0;a<3;++a){
         float extent=float(dim[a])*p.dx;
         float d=mc_wrap(x[3*i+a]-float(coord[a])*p.dx+.5f*extent,extent)-.5f*extent;
         float q=d/(p.dx*width_cells);s+=.5f*q*q;
     }
     return s;
+}
+MF_FN float mc_transport_cost(unsigned c,MF_PTR const float* x,unsigned i,
+                              MFHydroParamsV2 p,float width_cells) {
+    return mc_transport_cost_coord(c/(p.ny*p.nz),(c/p.nz)%p.ny,c%p.nz,p.nx,x,i,p,width_cells);
+}
+MF_FN float mc_transport_cost_slab(unsigned c,unsigned x_offset,unsigned halo,unsigned nx_global,
+                                   MF_PTR const float* x,unsigned i,MFHydroParamsV2 p,float width_cells) {
+    unsigned cx=c/(p.ny*p.nz)-halo;
+    return mc_transport_cost_coord((x_offset+cx)%nx_global,(c/p.nz)%p.ny,c%p.nz,nx_global,x,i,p,width_cells);
 }
 // Unequal marginals produce large dual potentials even when their sum is
 // small. Store a two-float expansion so cancellation does not set the solver's
@@ -44,6 +53,10 @@ struct MCLogSum {MCReal maximum;float sum,correction;unsigned count;};
 MF_FN MCReal mc_remap_logweight(unsigned cell,MF_PTR const float* pos,unsigned particle,
     MFHydroParamsV2 p,float width,MF_PTR const float* rows){
     return mc_real_add(mc_real_load(rows,cell),{-mc_transport_cost(cell,pos,particle,p,width),0});
+}
+MF_FN MCReal mc_remap_logweight_slab(unsigned cell,unsigned x_offset,unsigned halo,unsigned nx_global,
+    MF_PTR const float* pos,unsigned particle,MFHydroParamsV2 p,float width,MF_PTR const float* rows){
+    return mc_real_add(mc_real_load(rows,cell),{-mc_transport_cost_slab(cell,x_offset,halo,nx_global,pos,particle,p,width),0});
 }
 MF_FN void mc_log_add(MC_LOCAL MCLogSum& s,MCReal x){
     if(!s.count){s.maximum=x;s.sum=1;s.correction=0;s.count=1;return;}

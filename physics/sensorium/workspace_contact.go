@@ -92,5 +92,7 @@ func (f *workspace) contactKick(dt float32) error {
 	copy(q, qo)
 	f.health.Contact.ElasticEnergy = elastic
 	f.health.Contact.Kicks++
+	f.stability.invalidate()
+	f.checkpoints.invalidate()
 	return nil
 }

@@ -20,6 +20,15 @@ type Engine struct {
 	ctx      *C.ManifoldContext
 	GridSize [3]int
 	Spacing  float32
+	batch    struct {
+		oldRe       [spectralHeads]*C.ManifoldBuffer
+		oldIm       [spectralHeads]*C.ManifoldBuffer
+		ledgers     [spectralHeads]*C.ManifoldBuffer
+		occupations [spectralHeads]*C.ManifoldBuffer
+		occFlags    [spectralHeads]*C.ManifoldBuffer
+		forceFlags  [spectralHeads]*C.ManifoldBuffer
+		hydro       C.MFHydroParamsV2
+	}
 }
 
 // NewEngine retains the shared platform API. CUDA kernels are compiled into
@@ -419,6 +428,37 @@ func (e *Engine) CoherenceGPEStep(
 	metabolicRate, gateWidthMin, gateWidthMax, offenderWeightFloor, spatialSigma float32,
 	geometry ...*Buffer,
 ) {
+	if len(geometry) > 1 {
+		panic("one metric-volume buffer expected")
+	}
+	var metricVolume *Buffer
+	if len(geometry) == 1 {
+		metricVolume = geometry[0]
+	}
+	e.CoherenceGPEStepWithLedger(
+		oscPhase, oscOmega, oscAmp,
+		carrierReal, carrierImag, carrierOmega, carrierGateWidth,
+		kineticReal, kineticImag,
+		carrierAnchorIdx, carrierAnchorWeight, accums, numCarriersSnapshot, particlePos,
+		extraPotential, metricVolume, nil,
+		numOsc, maxCarriers,
+		dt, hbarEff, massEff, gInteraction, energyDecay, chemPot, invDomega2,
+		rngSeed, anchorEps, metricCoupling,
+		metabolicRate, gateWidthMin, gateWidthMax, offenderWeightFloor, spatialSigma,
+	)
+}
+
+func (e *Engine) CoherenceGPEStepWithLedger(
+	oscPhase, oscOmega, oscAmp *Buffer,
+	carrierReal, carrierImag, carrierOmega, carrierGateWidth *Buffer,
+	kineticReal, kineticImag *Buffer,
+	carrierAnchorIdx, carrierAnchorWeight, accums, numCarriersSnapshot, particlePos *Buffer,
+	extraPotential, metricVolume, waveLedger *Buffer,
+	numOsc, maxCarriers int,
+	dt, hbarEff, massEff, gInteraction, energyDecay, chemPot, invDomega2 float32,
+	rngSeed uint32, anchorEps, metricCoupling float32,
+	metabolicRate, gateWidthMin, gateWidthMax, offenderWeightFloor, spatialSigma float32,
+) {
 	e.check()
 	domainX := float32(e.GridSize[0]) * e.Spacing
 	domainY := float32(e.GridSize[1]) * e.Spacing
@@ -459,20 +499,23 @@ func (e *Engine) CoherenceGPEStep(
 	}
 
 	var metric *C.ManifoldBuffer
-	if len(geometry) > 1 {
-		panic("one metric-volume buffer expected")
+	if metricVolume != nil {
+		metric = metricVolume.cBuf
 	}
-	if len(geometry) == 1 && geometry[0] != nil {
-		metric = geometry[0].cBuf
+
+	var ledger *C.ManifoldBuffer
+	if waveLedger != nil {
+		ledger = waveLedger.cBuf
 	}
-	C.manifold_coherence_gpe_step_geometry(
+
+	C.manifold_coherence_gpe_step_geometry_ledger(
 		e.ctx,
 		oscPhase.cBuf, oscOmega.cBuf, oscAmp.cBuf,
 		carrierReal.cBuf, carrierImag.cBuf, carrierOmega.cBuf, carrierGateWidth.cBuf,
 		kineticReal.cBuf, kineticImag.cBuf,
 		carrierAnchorIdx.cBuf, carrierAnchorWeight.cBuf,
 		accums.cBuf, numCarriersSnapshot.cBuf, particlePos.cBuf,
-		prm, gp, extra, metric,
+		prm, gp, extra, metric, ledger,
 	)
 
 	e.check()
@@ -491,6 +534,8 @@ func (e *Engine) CoherenceGPEStep(
 	runtime.KeepAlive(numCarriersSnapshot)
 	runtime.KeepAlive(particlePos)
 	runtime.KeepAlive(extraPotential)
+	runtime.KeepAlive(metricVolume)
+	runtime.KeepAlive(waveLedger)
 	runtime.KeepAlive(e)
 }
 

@@ -16,10 +16,48 @@ static bool mf_v2_sync(ManifoldContext* ctx) {
     }
     return ctx->error.empty();
 }
+static const void* mf_v2_status_words(ManifoldBuffer* s) {
+    return [s->mtl_buffer contents];
+}
+
 static bool mf_v2_status_ok(ManifoldContext* ctx,ManifoldBuffer* s,unsigned n) {
     if(!mf_v2_sync(ctx)) return false;
     const auto* words=static_cast<const unsigned*>([s->mtl_buffer contents]);
     for(unsigned i=0;i<n;++i) if(words[i]) return false;
+    return true;
+}
+
+static bool mf_launch_mf_hydro_stage_slab_v2(ManifoldContext* ctx, ManifoldBuffer* b_initial, ManifoldBuffer* b_stage, ManifoldBuffer* b_acceleration, ManifoldBuffer* b_out, ManifoldBuffer* b_status, MFHydroParamsV2 p, unsigned second, unsigned cell_begin, unsigned cell_end) {
+    if(cell_end<=cell_begin) return true;
+    if(!ctx->get_pipeline("mf_hydro_stage_slab_v2")) return false;
+    KernelDispatch k(ctx,"mf_hydro_stage_slab_v2");
+    k.set_buffer(b_initial,0);
+    k.set_buffer(b_stage,1);
+    k.set_buffer(b_acceleration,2);
+    k.set_buffer(b_out,3);
+    k.set_buffer(b_status,4);
+    k.set_bytes(p,5);
+    k.set_bytes(second,6);
+    k.set_bytes(cell_begin,7);
+    k.set_bytes(cell_end,8);
+    k.dispatch_1d(cell_end-cell_begin);
+    k.buffer_barrier();
+    return true;
+}
+
+static bool mf_launch_mf_hydro_diagnostics_slab_v2(ManifoldContext* ctx, ManifoldBuffer* b_in, ManifoldBuffer* b_acceleration, ManifoldBuffer* b_out, ManifoldBuffer* b_status, MFHydroParamsV2 p, unsigned cell_begin, unsigned cell_end) {
+    if(cell_end<=cell_begin) return true;
+    if(!ctx->get_pipeline("mf_hydro_diagnostics_slab_v2")) return false;
+    KernelDispatch k(ctx,"mf_hydro_diagnostics_slab_v2");
+    k.set_buffer(b_in,0);
+    k.set_buffer(b_acceleration,1);
+    k.set_buffer(b_out,2);
+    k.set_buffer(b_status,3);
+    k.set_bytes(p,4);
+    k.set_bytes(cell_begin,5);
+    k.set_bytes(cell_end,6);
+    k.dispatch_1d(cell_end-cell_begin);
+    k.buffer_barrier();
     return true;
 }
 

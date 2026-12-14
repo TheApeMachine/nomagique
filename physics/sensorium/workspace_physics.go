@@ -40,40 +40,7 @@ func (fluid *workspace) hydroParams(dt float32) hydroParameters {
 }
 
 func (fluid *workspace) snapshotPhysics() func() {
-	fluid.engine.Synchronize()
-	buffers := fluid.allBuffers()
-
-	saved := make([][]uint32, len(buffers))
-
-	for i, b := range buffers {
-		if b != nil {
-			saved[i] = append([]uint32(nil), b.UInt32Slice()...)
-		}
-	}
-
-	waveReady := fluid.waveProjectionReady
-	rng := fluid.rngSeed
-	health := fluid.health
-	clock := fluid.physicalTime
-	phaseRate := fluid.lastPhaseRate
-	potential := append([]float32(nil), fluid.previousPotential...)
-
-	return func() {
-		fluid.engine.Synchronize()
-
-		for i, b := range buffers {
-			if b != nil {
-				copy(b.UInt32Slice(), saved[i])
-			}
-		}
-
-		fluid.waveProjectionReady = waveReady
-		fluid.rngSeed = rng
-		fluid.health = health
-		fluid.physicalTime = clock
-		fluid.lastPhaseRate = phaseRate
-		copy(fluid.previousPotential, potential)
-	}
+	return fluid.checkpoints.capture(fluid)
 }
 func (fluid *workspace) validateInputs() error {
 	if err := fluid.physics.validate(); err != nil {
@@ -140,8 +107,6 @@ func checkFlags(label string, b *Buffer, n int) error {
 
 func (fluid *workspace) depositDual() error {
 	fluid.engine.Synchronize()
-	fluid.hydro.Zero()
-
 	if fluid.particles > 0 {
 		if err := fluid.engine.DepositMaterial(fluid.pos, fluid.vel, fluid.mass, fluid.heat, fluid.materialEnergy, fluid.hydro, fluid.particleStatus, fluid.particles, fluid.hydroParams(1)); err != nil {
 			return err
@@ -150,9 +115,15 @@ func (fluid *workspace) depositDual() error {
 		if err := checkFlags("PIC deposit", fluid.particleStatus, fluid.particles); err != nil {
 			return err
 		}
+	} else {
+		fluid.hydro.Zero()
 	}
 
-	fluid.health.Sources.PICDepositEnergyResidual += sumHydroEnergy(fluid.hydro.Float32Slice(), fluid.domain.GridSpacing()) - fluid.materialTotal()
+	deposited := sumHydroEnergy(fluid.hydro.Float32Slice(), fluid.domain.GridSpacing())
+	residual := deposited - fluid.materialTotal()
+	fluid.health.Sources.PICDepositEnergyResidual += residual
+	fluid.stability.recordDeposit(deposited, residual)
+	fluid.checkpoints.invalidate()
 
 	return fluid.exportDual()
 }
@@ -174,6 +145,9 @@ func diagnosticBound(rate, factor float64) float64 {
 }
 
 func (fluid *workspace) stabilityLimit() (float64, error) {
+	if bound, ok := fluid.stability.applyCached(&fluid.health); ok {
+		return bound, nil
+	}
 	if err := fluid.validateInputs(); err != nil {
 		return 0, err
 	}
@@ -275,13 +249,18 @@ func (fluid *workspace) stabilityLimit() (float64, error) {
 		fluid.health.Integrator.ContactDT = limit
 	}
 
+	fluid.stability.recordLimit(bound, fluid.health.Integrator)
 	return bound, nil
 }
 
 func (fluid *workspace) gasDual(dt float32) error {
 	gravityBefore := fluid.health.Sources.GravityWork
 	fieldBefore := 0.0
-	before := sumHydroEnergy(fluid.hydro.Float32Slice(), fluid.domain.GridSpacing())
+	before := fluid.stability.hydroEnergyOr(func() float64 {
+		return sumHydroEnergy(fluid.hydro.Float32Slice(), fluid.domain.GridSpacing())
+	})
+	fluid.stability.invalidate()
+	fluid.checkpoints.invalidate()
 
 	if fluid.physics.GravityG > 0 {
 		fluid.gravityKickWork.Zero()
@@ -319,7 +298,7 @@ func (fluid *workspace) gasDual(dt float32) error {
 		fluid.health.Sources.ThermalConductionNet += float64(budget[2*i+1]) * vol
 	}
 
-	copy(fluid.hydro.UInt32Slice(), fluid.hydroOut.UInt32Slice())
+	fluid.hydro, fluid.hydroOut = fluid.hydroOut, fluid.hydro
 
 	if fluid.physics.GravityG > 0 {
 		if err := fluid.gravityKick(.5 * dt); err != nil {
@@ -332,7 +311,7 @@ func (fluid *workspace) gasDual(dt float32) error {
 			return err
 		}
 
-		copy(fluid.hydro.UInt32Slice(), fluid.hydroOut.UInt32Slice())
+		fluid.hydro, fluid.hydroOut = fluid.hydroOut, fluid.hydro
 		fluid.health.Sources.GravityWork += sumHydroEnergy(fluid.hydro.Float32Slice(), fluid.domain.GridSpacing()) - beforeCompatible
 	}
 
@@ -475,6 +454,8 @@ func (fluid *workspace) gatherDual(dt float32) error {
 	copy(fluid.vel.Float32Slice()[:3*n], fluid.velOut.Float32Slice()[:3*n])
 	copy(fluid.heat.Float32Slice()[:n], fluid.heatOut.Float32Slice()[:n])
 	copy(fluid.materialEnergy.Float32Slice()[:n], fluid.materialEnergyOut.Float32Slice()[:n])
+	fluid.stability.invalidate()
+	fluid.checkpoints.invalidate()
 
 	mass, _, _, _, mom := fluid.particleTotals()
 	s := &fluid.health.Sources
@@ -620,6 +601,8 @@ func (manifold *Manifold) SetPhysicsControls(p PhysicsControls) error {
 	}
 
 	manifold.work.physics = p
+	manifold.work.stability.invalidate()
+	manifold.work.checkpoints.invalidate()
 	return nil
 }
 

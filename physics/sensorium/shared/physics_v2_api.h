@@ -20,8 +20,13 @@ bool manifold_hydro_unpack_v2(ManifoldContext*,ManifoldBuffer* state,ManifoldBuf
 bool manifold_hydro_step_v2(ManifoldContext*,ManifoldBuffer* initial,ManifoldBuffer* output,
     ManifoldBuffer* work1,ManifoldBuffer* work2,ManifoldBuffer* status,
     ManifoldBuffer* acceleration,const MFHydroParamsV2*);
+bool manifold_hydro_stage_slab_v2(ManifoldContext*,ManifoldBuffer* initial,ManifoldBuffer* stage,
+    ManifoldBuffer* out,ManifoldBuffer* status,ManifoldBuffer* acceleration,
+    const MFHydroParamsV2*,unsigned second,unsigned x_begin,unsigned x_end);
 bool manifold_hydro_diagnostics_v2(ManifoldContext*,ManifoldBuffer* state,
     ManifoldBuffer* acceleration,ManifoldBuffer* diagnostics,ManifoldBuffer* status,const MFHydroParamsV2*);
+bool manifold_hydro_diagnostics_slab_v2(ManifoldContext*,ManifoldBuffer* state,
+    ManifoldBuffer* acceleration,ManifoldBuffer* diagnostics,ManifoldBuffer* status,const MFHydroParamsV2*,unsigned x_begin,unsigned x_end);
 bool manifold_wave_step_v2(ManifoldContext*,ManifoldBuffer* initial,ManifoldBuffer* output,
     ManifoldBuffer* work1,ManifoldBuffer* work2,ManifoldBuffer* potential,
     ManifoldBuffer* status,const MFWaveParamsV2*);

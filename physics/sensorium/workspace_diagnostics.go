@@ -5,118 +5,59 @@ import (
 	"math"
 )
 
-func (fluid *workspace) accountWaveHead(head int, oldRe, oldIm []float32) error {
-	n := int(fluid.domain.MaxModes)
-	acc := fluid.accums.Float32Slice()
-	ledger := fluid.waveLedger.Float32Slice()
-	potential := make([]float32, n)
-	for i := range n {
-		for j := range 6 {
-			if !finite(float64(acc[8*i+j])) {
-				return &CoupledStepError{"coherence accumulation", i, true, "nonfinite accumulator"}
-			}
-		}
-		potential[i] = -acc[8*i+2]
-		if fluid.spectralPotential != nil {
-			potential[i] += fluid.spectralPotential.Float32Slice()[i]
-		}
-	}
-	dw := fluid.domain.binWidth()
-	energy := func(re, im, v []float32) (waveEnergy, error) {
-		var metric []float32
-		if fluid.spectralMetric != nil {
-			metric = fluid.spectralMetric.Float32Slice()[:n]
-		}
-		return spectralGeometryEnergy(re, im, v, metric, dw, fluid.physics.Units.Hbar, massEff, fluid.rates.gInteraction, 0)
-	}
-	oldPotential := fluid.previousPotential[head*n : (head+1)*n]
-	oldH, err := energy(oldRe, oldIm, oldPotential)
-	if err != nil {
-		return err
-	}
-	currentH, err := energy(oldRe, oldIm, potential)
-	if err != nil {
-		return err
-	}
-	stages := make([]waveEnergy, 3)
-	re, im := make([]float32, n), make([]float32, n)
-	for stage := range 3 {
-		for i := range n {
-			re[i] = ledger[6*i+2*stage]
-			im[i] = ledger[6*i+2*stage+1]
-		}
-		stages[stage], err = energy(re, im, potential)
-		if err != nil {
-			return &CoupledStepError{"GPE stage ledger", stage, true, err.Error()}
-		}
-	}
-	s := &fluid.health.Sources
-	referencePotential := append([]float32(nil), fluid.reciprocalPotential.Float32Slice()[:n]...)
-	if fluid.spectralPotential != nil {
-		for i := range referencePotential {
-			referencePotential[i] += fluid.spectralPotential.Float32Slice()[i]
-		}
-	}
-	referenceH, err := energy(oldRe, oldIm, referencePotential)
-	if err != nil {
-		return err
-	}
-	// Exact algebraic partition under a declared parameter-first convention:
-	// old (positions, parameters) -> old positions/new parameters -> new both.
-	s.CoherenceParameterWork += referenceH.total() - oldH.total()
-	s.CoherenceMotionPotentialChange += currentH.total() - referenceH.total()
-	s.CoherencePotentialWork += currentH.total() - oldH.total()
-	s.ConservativeWaveError += stages[0].total() - currentH.total()
-	s.CoherenceDampingWork += stages[1].total() - stages[0].total()
-	s.CoherenceDriveWork += stages[2].total() - stages[1].total()
-	s.CoherenceDampingNorm += stages[1].Norm - stages[0].Norm
-	s.CoherenceDriveNorm += stages[2].Norm - stages[1].Norm
-	// Readouts sum independent heads. The mean head used for projection is not
-	// a replacement of their physical states, and is not added to this budget.
-	w := &fluid.health.Wave
-	last := stages[2]
-	w.Norm += last.Norm
-	w.Kinetic += last.Kinetic
-	w.Potential += last.Potential
-	w.Nonlinear += last.Nonlinear
-	w.Chemical += last.Chemical
-	copy(oldPotential, potential)
-	return nil
-}
-
 func (fluid *workspace) measureHealth() error {
 	fluid.health.Implementation = PhysicsImplementation{ConservativeRemap: true, ReciprocalSpectralForce: true, NodeCheckedSpaceTimeGuidance: true, ProjectedSpatialWave: true, ExternalFieldDrive: true}
 	fluid.engine.Synchronize()
 	if err := fluid.validateInputs(); err != nil {
 		return err
 	}
-	if err := fluid.engine.HydroRates(fluid.hydro, fluid.acceleration, fluid.hydroDiagnostics, fluid.hydroStatus, fluid.hydroParams(1)); err != nil {
-		return err
-	}
-	if err := checkFlags("gas health", fluid.hydroStatus, fluid.domain.CellCount()); err != nil {
-		return err
-	}
 	d := fluid.domain
 	dx := d.GridSpacing()
 	vol := dx * dx * dx
 	n := d.CellCount()
-	rho, mom, thermal, u, diag := fluid.rho.Float32Slice(), fluid.mom.Float32Slice(), fluid.energy.Float32Slice(), fluid.hydro.Float32Slice(), fluid.hydroDiagnostics.Float32Slice()
+	rho, mom, thermal, u := fluid.rho.Float32Slice(), fluid.mom.Float32Slice(), fluid.energy.Float32Slice(), fluid.hydro.Float32Slice()
+	etaPressure := float32(fluid.physics.EtaPressure)
 	h := GasHealth{MinDensity: math.MaxFloat64, MinPressure: math.MaxFloat64, MinTemperature: math.MaxFloat64}
+	dims := [3]int{d.GridX, d.GridY, d.GridZ}
 	for z := 0; z < d.GridZ; z++ {
 		for y := 0; y < d.GridY; y++ {
 			for x := 0; x < d.GridX; x++ {
 				j := x + d.GridX*(y+d.GridY*z)
 				i := z + d.GridZ*(y+d.GridY*x)
-				r, e := float64(rho[j]), float64(thermal[j])
-				k, et := float64(diag[8*i+1]), float64(u[6*i+4])
+				r32 := rho[j]
+				if r32 == 0 {
+					for c := range 6 {
+						if u[6*i+c] != 0 {
+							return &CoupledStepError{"gas health", i, false, "invalid vacuum state"}
+						}
+					}
+					h.MinDensity = 0
+					h.MinPressure = 0
+					h.MinTemperature = 0
+					continue
+				}
+				r, e := float64(r32), float64(thermal[j])
+				mx32, my32, mz32 := mom[3*j], mom[3*j+1], mom[3*j+2]
+				ux32, uy32, uz32 := mx32/r32, my32/r32, mz32/r32
+				k32 := float32(0.5)*r32*ux32*ux32 + float32(0.5)*r32*uy32*uy32 + float32(0.5)*r32*uz32*uz32
+				et32 := u[6*i+4]
+				ec32 := et32 - k32
+				disagreement32 := ec32 - u[6*i+5]
+				speed32 := float32(math.Sqrt(float64(ux32*ux32 + uy32*uy32 + uz32*uz32)))
+				k, et := float64(k32), float64(et32)
+				speed := float64(speed32)
+				if !finite(r) || !finite(e) || !finite(k) || !finite(et) || !finite(speed) || !finite(float64(disagreement32)) {
+					return &CoupledStepError{"gas health", i, false, "nonfinite gas state"}
+				}
 				h.Mass += r * vol
 				h.Internal += e * vol
 				h.Kinetic += k * vol
 				h.Total += et * vol
-				p, t, sound, speed := (d.Gamma-1)*e, 0.0, 0.0, float64(diag[8*i+3])
-				if r > 0 {
-					t = e / (r * d.CV)
-					sound = math.Sqrt(d.Gamma * p / r)
+				p := (d.Gamma - 1) * e
+				t := e / (r * d.CV)
+				sound := math.Sqrt(d.Gamma * p / r)
+				if !finite(p) || !finite(t) || !finite(sound) {
+					return &CoupledStepError{"gas health", i, false, "nonfinite gas thermodynamics"}
 				}
 				h.MinDensity = math.Min(h.MinDensity, r)
 				h.MinPressure = math.Min(h.MinPressure, p)
@@ -126,45 +67,46 @@ func (fluid *workspace) measureHealth() error {
 				if sound > 0 {
 					h.MaxMach = math.Max(h.MaxMach, speed/sound)
 				}
-
 				if sound <= 0 && speed > 0 {
 					h.ColdMovingCells++
 				}
-				difference := math.Abs(float64(diag[8*i+2])) / math.Max(math.Abs(et), math.SmallestNonzeroFloat32)
+				difference := math.Abs(float64(disagreement32)) / math.Max(math.Abs(et), math.SmallestNonzeroFloat32)
 				h.DisagreementMean += difference
 				h.DisagreementMax = math.Max(h.DisagreementMax, difference)
 				if difference > fluid.physics.EtaPressure {
 					h.DisagreementCount++
 				}
-				h.AuxiliaryFraction += float64(diag[8*i+7])
-				vorticity := float64(diag[8*i+4])
-				h.VorticityRMS += vorticity * vorticity
-				h.VorticityMax = math.Max(h.VorticityMax, vorticity)
+				if !(ec32 > etaPressure*et32) {
+					h.AuxiliaryFraction++
+				}
 				var grad [3][3]float64
 				c := [3]int{x, y, z}
-				dims := [3]int{d.GridX, d.GridY, d.GridZ}
 				for a := range 3 {
 					left, right := c, c
 					left[a] = wrapIndex(c[a]-1, dims[a])
 					right[a] = wrapIndex(c[a]+1, dims[a])
+					li := left[0] + d.GridX*(left[1]+d.GridY*left[2])
+					ri := right[0] + d.GridX*(right[1]+d.GridY*right[2])
+					rLeft := float64(rho[li])
+					rRight := float64(rho[ri])
 					for b := range 3 {
-						li := left[0] + d.GridX*(left[1]+d.GridY*left[2])
-						ri := right[0] + d.GridX*(right[1]+d.GridY*right[2])
-						lv := cellVelocity(rho, mom, left[0], left[1], left[2], d.GridX, d.GridY, b)
-						rv := cellVelocity(rho, mom, right[0], right[1], right[2], d.GridX, d.GridY, b)
-						if r > 0 {
-							cv := float64(mom[3*j+b]) / r
-							switch {
-							case rho[li] > 0 && rho[ri] > 0:
-								grad[b][a] = (rv - lv) / (2 * dx)
-							case rho[ri] > 0:
-								grad[b][a] = (rv - cv) / dx
-							case rho[li] > 0:
-								grad[b][a] = (cv - lv) / dx
-							}
+						cv := float64(mom[3*j+b]) / r
+						switch {
+						case rLeft > 0 && rRight > 0:
+							grad[b][a] = (float64(mom[3*ri+b])/rRight - float64(mom[3*li+b])/rLeft) / (2 * dx)
+						case rRight > 0:
+							grad[b][a] = (float64(mom[3*ri+b])/rRight - cv) / dx
+						case rLeft > 0:
+							grad[b][a] = (cv - float64(mom[3*li+b])/rLeft) / dx
 						}
 					}
 				}
+				wx := grad[2][1] - grad[1][2]
+				wy := grad[0][2] - grad[2][0]
+				wz := grad[1][0] - grad[0][1]
+				vorticity := math.Sqrt(wx*wx + wy*wy + wz*wz)
+				h.VorticityRMS += vorticity * vorticity
+				h.VorticityMax = math.Max(h.VorticityMax, vorticity)
 				div := grad[0][0] + grad[1][1] + grad[2][2]
 				strain2, power := 0.0, 0.0
 				for a := range 3 {

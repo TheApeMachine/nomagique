@@ -358,4 +358,115 @@ static bool mc_launch_mc_pilot_checked_time_step(ManifoldContext* ctx, ManifoldB
     k.dispatch_1d(particles);
     k.buffer_barrier();return true;
 }
+static bool mc_launch_mc_hydro_budget_slab(ManifoldContext* ctx, ManifoldBuffer* initial, ManifoldBuffer* stage, ManifoldBuffer* ledger, ManifoldBuffer* status, MFHydroParamsV2 p, unsigned cell_begin, unsigned cell_end) {
+    if(cell_end<=cell_begin)return true;
+    KernelDispatch k(ctx,"mc_hydro_budget_slab");if(!k.pso)return false;k.buffer_barrier();
+    k.set_buffer(initial,0);k.set_buffer(stage,1);k.set_buffer(ledger,2);k.set_buffer(status,3);
+    k.set_bytes(p,4);k.set_bytes(cell_begin,5);k.set_bytes(cell_end,6);
+    k.dispatch_1d(cell_end-cell_begin);k.buffer_barrier();return true;
+}
+static bool mc_launch_mc_gravity_compatible_slab(ManifoldContext* ctx, ManifoldBuffer* flux_initial, ManifoldBuffer* flux_stage, ManifoldBuffer* state, ManifoldBuffer* phi0, ManifoldBuffer* phi1, ManifoldBuffer* kick_work, ManifoldBuffer* out, ManifoldBuffer* status, MFHydroParamsV2 p, unsigned cell_begin, unsigned cell_end) {
+    if(cell_end<=cell_begin)return true;
+    KernelDispatch k(ctx,"mc_gravity_compatible_slab");if(!k.pso)return false;k.buffer_barrier();
+    k.set_buffer(flux_initial,0);k.set_buffer(flux_stage,1);k.set_buffer(state,2);k.set_buffer(phi0,3);
+    k.set_buffer(phi1,4);k.set_buffer(kick_work,5);k.set_buffer(out,6);k.set_buffer(status,7);
+    k.set_bytes(p,8);k.set_bytes(cell_begin,9);k.set_bytes(cell_end,10);
+    k.dispatch_1d(cell_end-cell_begin);k.buffer_barrier();return true;
+}
+static bool mc_launch_mc_gravity_kick_slab(ManifoldContext* ctx, ManifoldBuffer* state, ManifoldBuffer* acceleration, ManifoldBuffer* status, MFHydroParamsV2 p, unsigned cell_begin, unsigned cell_end) {
+    if(cell_end<=cell_begin)return true;
+    KernelDispatch k(ctx,"mc_gravity_kick_slab");if(!k.pso)return false;k.buffer_barrier();
+    k.set_buffer(state,0);k.set_buffer(acceleration,1);k.set_buffer(status,2);
+    k.set_bytes(p,3);k.set_bytes(cell_begin,4);k.set_bytes(cell_end,5);
+    k.dispatch_1d(cell_end-cell_begin);k.buffer_barrier();return true;
+}
+static bool mc_launch_mc_poisson_init_slab(ManifoldContext* ctx, ManifoldBuffer* state, ManifoldBuffer* field, ManifoldBuffer* status, MFHydroParamsV2 p, float G, unsigned halo) {
+    KernelDispatch k(ctx,"mc_poisson_init_slab");if(!k.pso)return false;k.buffer_barrier();
+    k.set_buffer(state,0);k.set_buffer(field,1);k.set_buffer(status,2);
+    k.set_bytes(p,3);k.set_bytes(G,4);k.set_bytes(halo,5);
+    k.dispatch_1d(p.n);k.buffer_barrier();return true;
+}
+static bool mc_launch_mc_poisson_spectral_pencils(ManifoldContext* ctx, ManifoldBuffer* field, ManifoldBuffer* status, unsigned nx_global, unsigned ny_global, unsigned nz_global, float dx, unsigned yz_begin, unsigned yz_count) {
+    if(!yz_count)return true;
+    KernelDispatch k(ctx,"mc_poisson_spectral_pencils");if(!k.pso)return false;k.buffer_barrier();
+    k.set_buffer(field,0);k.set_buffer(status,1);k.set_bytes(nx_global,2);k.set_bytes(ny_global,3);
+    k.set_bytes(nz_global,4);k.set_bytes(dx,5);k.set_bytes(yz_begin,6);k.set_bytes(yz_count,7);
+    k.dispatch_1d(int64_t(nx_global)*yz_count);k.buffer_barrier();return true;
+}
+static bool mc_launch_mc_poisson_export_slab(ManifoldContext* ctx, ManifoldBuffer* field, ManifoldBuffer* phi_padded, ManifoldBuffer* status, MFHydroParamsV2 p, unsigned halo) {
+    KernelDispatch k(ctx,"mc_poisson_export_slab");if(!k.pso)return false;k.buffer_barrier();
+    k.set_buffer(field,0);k.set_buffer(phi_padded,1);k.set_buffer(status,2);
+    k.set_bytes(p,3);k.set_bytes(halo,4);
+    k.dispatch_1d(p.n);k.buffer_barrier();return true;
+}
+static bool mc_launch_mc_poisson_grad_slab(ManifoldContext* ctx, ManifoldBuffer* phi_padded, ManifoldBuffer* acceleration, ManifoldBuffer* status, MFHydroParamsV2 p, unsigned cell_begin, unsigned cell_end) {
+    if(cell_end<=cell_begin)return true;
+    KernelDispatch k(ctx,"mc_poisson_grad_slab");if(!k.pso)return false;k.buffer_barrier();
+    k.set_buffer(phi_padded,0);k.set_buffer(acceleration,1);k.set_buffer(status,2);
+    k.set_bytes(p,3);k.set_bytes(cell_begin,4);k.set_bytes(cell_end,5);
+    k.dispatch_1d(cell_end-cell_begin);k.buffer_barrier();return true;
+}
+static bool mc_launch_mc_project_modes_slab(ManifoldContext* ctx, ManifoldBuffer* mode_real, ManifoldBuffer* mode_imag, ManifoldBuffer* anchor_pos, ManifoldBuffer* anchor_weight, ManifoldBuffer* psi_re, ManifoldBuffer* psi_im, unsigned num_modes, unsigned anchors_per_mode, unsigned x_offset, unsigned nx_local, unsigned nx_global, unsigned ny, unsigned nz, unsigned halo, float dx, float sigma) {
+    int64_t cells=int64_t(nx_local)*ny*nz;if(!cells)return true;
+    KernelDispatch k(ctx,"mc_project_modes_slab");if(!k.pso)return false;k.buffer_barrier();
+    k.set_buffer(mode_real,0);k.set_buffer(mode_imag,1);k.set_buffer(anchor_pos,2);k.set_buffer(anchor_weight,3);
+    k.set_buffer(psi_re,4);k.set_buffer(psi_im,5);k.set_bytes(num_modes,6);k.set_bytes(anchors_per_mode,7);
+    k.set_bytes(x_offset,8);k.set_bytes(nx_local,9);k.set_bytes(nx_global,10);k.set_bytes(ny,11);
+    k.set_bytes(nz,12);k.set_bytes(halo,13);k.set_bytes(dx,14);k.set_bytes(sigma,15);
+    k.dispatch_1d(cells);k.buffer_barrier();return true;
+}
+static bool mc_launch_mc_remap_slab_rows(ManifoldContext* ctx, ManifoldBuffer* state, ManifoldBuffer* pos, ManifoldBuffer* columns, ManifoldBuffer* rows, ManifoldBuffer* status, ManifoldBuffer* active, unsigned active_count, unsigned particles, MFHydroParamsV2 p, unsigned x_offset, unsigned halo, unsigned nx_global, float width, float mass_scale) {
+    if(!active_count)return true;
+    KernelDispatch k(ctx,"mc_remap_slab_rows");if(!k.pso)return false;k.buffer_barrier();
+    k.set_buffer(state,0);k.set_buffer(pos,1);k.set_buffer(columns,2);k.set_buffer(rows,3);
+    k.set_buffer(status,4);k.set_buffer(active,5);k.set_bytes(active_count,6);k.set_bytes(particles,7);
+    k.set_bytes(p,8);k.set_bytes(x_offset,9);k.set_bytes(halo,10);k.set_bytes(nx_global,11);
+    k.set_bytes(width,12);k.set_bytes(mass_scale,13);
+    k.dispatch_1d(int64_t(active_count)*k.pso.threadExecutionWidth);k.buffer_barrier();return true;
+}
+static bool mc_launch_mc_remap_slab_col_partial(ManifoldContext* ctx, ManifoldBuffer* state, ManifoldBuffer* pos, ManifoldBuffer* rows, ManifoldBuffer* partial, ManifoldBuffer* peak_vel, ManifoldBuffer* status, unsigned particles, MFHydroParamsV2 p, unsigned x_offset, unsigned halo, unsigned nx_global, float width, float mass_scale, ManifoldBuffer* active, unsigned active_count) {
+    if(!particles)return true;
+    KernelDispatch k(ctx,"mc_remap_slab_col_partial");if(!k.pso)return false;k.buffer_barrier();
+    k.set_buffer(state,0);k.set_buffer(pos,1);k.set_buffer(rows,2);k.set_buffer(partial,3);
+    k.set_buffer(peak_vel,4);k.set_buffer(status,5);k.set_bytes(particles,6);k.set_bytes(p,7);
+    k.set_bytes(x_offset,8);k.set_bytes(halo,9);k.set_bytes(nx_global,10);k.set_bytes(width,11);
+    k.set_bytes(mass_scale,12);k.set_buffer(active,13);k.set_bytes(active_count,14);
+    k.dispatch_1d(int64_t(particles)*k.pso.threadExecutionWidth);k.buffer_barrier();return true;
+}
+static bool mc_launch_mc_remap_slab_residual(ManifoldContext* ctx, ManifoldBuffer* state, ManifoldBuffer* pos, ManifoldBuffer* rows, ManifoldBuffer* columns, ManifoldBuffer* residual, ManifoldBuffer* status, ManifoldBuffer* active, unsigned active_count, unsigned particles, MFHydroParamsV2 p, unsigned x_offset, unsigned halo, unsigned nx_global, float width, float mass_scale) {
+    if(!active_count)return true;
+    KernelDispatch k(ctx,"mc_remap_slab_residual");if(!k.pso)return false;k.buffer_barrier();
+    k.set_buffer(state,0);k.set_buffer(pos,1);k.set_buffer(rows,2);k.set_buffer(columns,3);
+    k.set_buffer(residual,4);k.set_buffer(status,5);k.set_buffer(active,6);k.set_bytes(active_count,7);
+    k.set_bytes(particles,8);k.set_bytes(p,9);k.set_bytes(x_offset,10);k.set_bytes(halo,11);
+    k.set_bytes(nx_global,12);k.set_bytes(width,13);k.set_bytes(mass_scale,14);
+    k.dispatch_1d(int64_t(active_count)*k.pso.threadExecutionWidth);k.buffer_barrier();return true;
+}
+static bool mc_launch_mc_remap_slab_moments1(ManifoldContext* ctx, ManifoldBuffer* state, ManifoldBuffer* pos, ManifoldBuffer* rows, ManifoldBuffer* ls_global, ManifoldBuffer* ref_vel, ManifoldBuffer* out_moments, ManifoldBuffer* status, unsigned particles, MFHydroParamsV2 p, unsigned x_offset, unsigned halo, unsigned nx_global, float width, float mass_scale, ManifoldBuffer* active, unsigned active_count) {
+    if(!particles)return true;
+    KernelDispatch k(ctx,"mc_remap_slab_moments1");if(!k.pso)return false;k.buffer_barrier();
+    k.set_buffer(state,0);k.set_buffer(pos,1);k.set_buffer(rows,2);k.set_buffer(ls_global,3);
+    k.set_buffer(ref_vel,4);k.set_buffer(out_moments,5);k.set_buffer(status,6);k.set_bytes(particles,7);
+    k.set_bytes(p,8);k.set_bytes(x_offset,9);k.set_bytes(halo,10);k.set_bytes(nx_global,11);
+    k.set_bytes(width,12);k.set_bytes(mass_scale,13);k.set_buffer(active,14);k.set_bytes(active_count,15);
+    k.dispatch_1d(particles);k.buffer_barrier();return true;
+}
+static bool mc_launch_mc_remap_slab_moments2(ManifoldContext* ctx, ManifoldBuffer* state, ManifoldBuffer* pos, ManifoldBuffer* rows, ManifoldBuffer* ls_global, ManifoldBuffer* ref_vel, ManifoldBuffer* delta_vel, ManifoldBuffer* phi0, ManifoldBuffer* phi1, ManifoldBuffer* at_particle, ManifoldBuffer* out_var_work, ManifoldBuffer* status, unsigned particles, MFHydroParamsV2 p, unsigned x_offset, unsigned halo, unsigned nx_global, float width, float mass_scale, unsigned gravity_enabled, ManifoldBuffer* active, unsigned active_count) {
+    if(!particles)return true;
+    KernelDispatch k(ctx,"mc_remap_slab_moments2");if(!k.pso)return false;k.buffer_barrier();
+    k.set_buffer(state,0);k.set_buffer(pos,1);k.set_buffer(rows,2);k.set_buffer(ls_global,3);
+    k.set_buffer(ref_vel,4);k.set_buffer(delta_vel,5);k.set_buffer(phi0,6);k.set_buffer(phi1,7);
+    k.set_buffer(at_particle,8);k.set_buffer(out_var_work,9);k.set_buffer(status,10);k.set_bytes(particles,11);
+    k.set_bytes(p,12);k.set_bytes(x_offset,13);k.set_bytes(halo,14);k.set_bytes(nx_global,15);
+    k.set_bytes(width,16);k.set_bytes(mass_scale,17);k.set_bytes(gravity_enabled,18);
+    k.set_buffer(active,19);k.set_bytes(active_count,20);
+    k.dispatch_1d(particles);k.buffer_barrier();return true;
+}
+static bool mc_launch_mc_gravity_remap_phi_sample(ManifoldContext* ctx, ManifoldBuffer* pos, ManifoldBuffer* phi0, ManifoldBuffer* phi1, ManifoldBuffer* at_particle, ManifoldBuffer* status, unsigned particles, MFHydroParamsV2 p) {
+    if(!particles)return true;
+    KernelDispatch k(ctx,"mc_gravity_remap_phi_sample");if(!k.pso)return false;k.buffer_barrier();
+    k.set_buffer(pos,0);k.set_buffer(phi0,1);k.set_buffer(phi1,2);k.set_buffer(at_particle,3);
+    k.set_buffer(status,4);k.set_bytes(particles,5);k.set_bytes(p,6);
+    k.dispatch_1d(particles);k.buffer_barrier();return true;
+}
 #include "shared/coupled_host.inc"

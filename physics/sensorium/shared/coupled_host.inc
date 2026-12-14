@@ -124,12 +124,15 @@ extern "C" bool manifold_pic_remap_conservative(ManifoldContext* c,ManifoldBuffe
         ok=mc_launch_mc_remap_rows(c,u,x,cols,rows,cellflags,np,p,width,scale)&&
            mc_launch_mc_remap_columns(c,u,x,m,rows,cols,flags,np,p,width,active,active_count);
         if((it+1)%8==0||it+1==iterations){
-            ok=ok&&mc_launch_mc_remap_residual(c,u,x,rows,cols,errors,cellflags,np,p,width,scale)&&
-               mf_v2_status_ok(c,cellflags,p.n)&&mf_v2_status_ok(c,flags,np);
+            ok=ok&&mc_launch_mc_remap_residual(c,u,x,rows,cols,errors,cellflags,np,p,width,scale)&&mf_v2_sync(c);
             if(!ok)break;
-            float worst=0;auto er=static_cast<const float*>(manifold_get_buffer_pointer(errors));
-            if(!er){ok=false;break;}
-            for(unsigned j=0;j<p.n;++j)worst=std::max(worst,er[j]);
+            auto cf=static_cast<const unsigned*>(manifold_get_buffer_pointer(cellflags));
+            auto er=static_cast<const float*>(manifold_get_buffer_pointer(errors));
+            if(!cf||!er){ok=false;break;}
+            float worst=0;
+            for(unsigned j:active_cells){if(cf[j]){ok=false;break;}worst=std::max(worst,er[j]);}
+            for(unsigned i=0;i<np&&ok;++i)if(fs[i])ok=false;
+            if(!ok)break;
             diag[0]=worst;diag[1]=float(it+1);
             if(worst<=tolerance){converged=true;break;}
             auto values=static_cast<float*>(manifold_get_buffer_pointer(cols));
@@ -303,6 +306,68 @@ extern "C" bool manifold_coherence_reciprocal(ManifoldContext* c,
     bool synced=manifold_synchronize_checked(c);manifold_destroy_buffer(occupation);return ok&&synced;
 }
 
+extern "C" bool manifold_coherence_reciprocal_batch(ManifoldContext* c,
+    ManifoldBuffer* x,ManifoldBuffer* previous_x,ManifoldBuffer* amp,ManifoldBuffer* omega,
+    ManifoldBuffer* mode_omega,ManifoldBuffer* linewidth,ManifoldBuffer* indices,ManifoldBuffer* weights,
+    ManifoldBuffer* const* old_re,ManifoldBuffer* const* old_im,ManifoldBuffer* const* ledgers,
+    ManifoldBuffer* const* occupations,ManifoldBuffer* force,ManifoldBuffer* reference_potential,
+    ManifoldBuffer* const* occ_flags,ManifoldBuffer* pot_flags,ManifoldBuffer* const* force_flags,
+    ManifoldBuffer* summary_flags,
+    unsigned heads,unsigned np,unsigned modes,unsigned anchors,float sigma,float domega,const MFHydroParamsV2* pp) {
+    if(!pp||!mf_hydro_params_valid(*pp)||!heads||!np||!modes||!anchors||anchors>32||
+       !std::isfinite(sigma)||sigma<0||!std::isfinite(domega)||domega<=0||
+       np>0x1fffffffu||modes>0x1fffffffu||
+       !old_re||!old_im||!ledgers||!occupations||!occ_flags||!force_flags||
+       !mf_v2_ready(c,{x,previous_x,amp,omega,mode_omega,linewidth,indices,weights,force,reference_potential,pot_flags,summary_flags}))return false;
+    uint64_t n=np,m=modes,max_nm=n>m?n:m;
+    if(!mf_v2_enough(x,n*12)||!mf_v2_enough(previous_x,n*12)||!mf_v2_enough(force,n*12)||
+       !mf_v2_enough(amp,n*4)||!mf_v2_enough(omega,n*4)||!mf_v2_enough(mode_omega,m*4)||
+       !mf_v2_enough(linewidth,m*4)||!mf_v2_enough(indices,m*anchors*4)||!mf_v2_enough(weights,m*anchors*4)||
+       !mf_v2_enough(reference_potential,m*4)||!mf_v2_enough(pot_flags,m*4)||!mf_v2_enough(summary_flags,max_nm*4))return false;
+    std::vector<ManifoldBuffer*> writable={force,reference_potential,pot_flags,summary_flags};
+    std::vector<ManifoldBuffer*> inputs={x,previous_x,amp,omega,mode_omega,linewidth,indices,weights};
+    writable.reserve(4+size_t(heads)*3);
+    inputs.reserve(8+size_t(heads)*3);
+    for(unsigned h=0;h<heads;++h){
+        if(!mf_v2_ready(c,{old_re[h],old_im[h],ledgers[h],occupations[h],occ_flags[h],force_flags[h]}))return false;
+        if(!mf_v2_enough(old_re[h],m*4)||!mf_v2_enough(old_im[h],m*4)||!mf_v2_enough(ledgers[h],m*24)||
+           !mf_v2_enough(occupations[h],m*4)||!mf_v2_enough(occ_flags[h],m*4)||!mf_v2_enough(force_flags[h],n*4))return false;
+        writable.push_back(occupations[h]);writable.push_back(occ_flags[h]);writable.push_back(force_flags[h]);
+        inputs.push_back(old_re[h]);inputs.push_back(old_im[h]);inputs.push_back(ledgers[h]);
+    }
+    for(size_t i=0;i<writable.size();++i){
+        for(size_t j=i+1;j<writable.size();++j)if(writable[i]==writable[j])return false;
+        for(auto in:inputs)if(writable[i]==in)return false;
+    }
+    bool ok=mc_launch_mc_reciprocal_potential(c,previous_x,amp,omega,mode_omega,linewidth,indices,weights,reference_potential,pot_flags,np,modes,anchors,sigma,*pp);
+    for(unsigned h=0;h<heads&&ok;++h){
+        ok=mc_launch_mc_reciprocal_occupation(c,old_re[h],old_im[h],ledgers[h],occupations[h],occ_flags[h],modes,domega,*pp)&&
+           mc_launch_mc_reciprocal_force(c,x,amp,omega,mode_omega,linewidth,indices,weights,occupations[h],force,force_flags[h],np,modes,anchors,sigma,*pp);
+    }
+    if(!mf_v2_sync(c)||!ok)return false;
+    auto report_flag=[&](ManifoldBuffer* buf,unsigned count)->bool{
+        auto words=static_cast<const unsigned*>(manifold_get_buffer_pointer(buf));
+        if(!words)return false;
+        for(unsigned idx=0;idx<count;++idx){
+            if(words[idx]){
+                auto out=static_cast<unsigned*>(manifold_get_buffer_pointer(summary_flags));
+                if(out){
+                    for(unsigned z=0;z<max_nm;++z)out[z]=0;
+                    out[idx]=words[idx];
+                }
+                return false;
+            }
+        }
+        return true;
+    };
+    if(!report_flag(pot_flags,modes))return false;
+    for(unsigned h=0;h<heads;++h){
+        if(!report_flag(occ_flags[h],modes))return false;
+        if(!report_flag(force_flags[h],np))return false;
+    }
+    return true;
+}
+
 extern "C" bool manifold_pilot_checked_time(ManifoldContext* c,ManifoldBuffer* x,ManifoldBuffer* m,ManifoldBuffer* prior,
     ManifoldBuffer* re,ManifoldBuffer* im,ManifoldBuffer* re1,ManifoldBuffer* im1,ManifoldBuffer* xo,ManifoldBuffer* guide,ManifoldBuffer* report,ManifoldBuffer* flags,
     unsigned particles,const MFHydroParamsV2* pp,float hbar,float tolerance,float maxcells){
@@ -312,4 +377,146 @@ extern "C" bool manifold_pilot_checked_time(ManifoldContext* c,ManifoldBuffer* x
        !mf_v2_enough(guide,12*n)||!mf_v2_enough(report,16*n)||!mf_v2_enough(flags,4*n)||!mf_v2_enough(re,4ull*pp->n)||!mf_v2_enough(im,4ull*pp->n)||!mf_v2_enough(re1,4ull*pp->n)||!mf_v2_enough(im1,4ull*pp->n))return false;
     if(!particles)return true;
     return mc_launch_mc_pilot_checked_time_step(c,x,m,prior,re,im,re1,im1,xo,guide,report,flags,particles,*pp,hbar,tolerance,maxcells)&&mf_v2_status_ok(c,flags,particles);
+}
+
+extern "C" bool manifold_hydro_budget_slab(ManifoldContext* ctx,ManifoldBuffer* initial,ManifoldBuffer* stage,ManifoldBuffer* out,ManifoldBuffer* flags,const MFHydroParamsV2* pp,unsigned x_begin,unsigned x_end){
+    if(!pp||!mf_hydro_params_valid(*pp)||pp->gravity||x_begin>=x_end||x_end>pp->nx||!mf_v2_ready(ctx,{initial,stage,out,flags})||!mf_v2_distinct({initial,stage,out,flags}))return false;
+    auto p=*pp;uint64_t n=p.n,stride=uint64_t(p.ny)*uint64_t(p.nz);
+    unsigned cbegin=unsigned(uint64_t(x_begin)*stride),cend=unsigned(uint64_t(x_end)*stride);
+    if(n>0x1fffffffu||!mf_v2_enough(initial,n*24)||!mf_v2_enough(stage,n*24)||!mf_v2_enough(out,n*8)||!mf_v2_enough(flags,n*4))return false;
+    return mc_launch_mc_hydro_budget_slab(ctx,initial,stage,out,flags,p,cbegin,cend)&&mf_v2_status_ok_range(ctx,flags,cbegin,cend);
+}
+
+extern "C" bool manifold_gravity_compatible_slab(ManifoldContext* ctx,ManifoldBuffer* flux_initial,ManifoldBuffer* flux_stage,ManifoldBuffer* state,ManifoldBuffer* phi0,ManifoldBuffer* phi1,ManifoldBuffer* kick_work,ManifoldBuffer* out,ManifoldBuffer* flags,const MFHydroParamsV2* pp,unsigned x_begin,unsigned x_end){
+    if(!pp||!mf_hydro_params_valid(*pp)||x_begin>=x_end||x_end>pp->nx||!mc_buffers(ctx,{flux_initial,flux_stage,state,phi0,phi1,kick_work,out,flags}))return false;
+    auto p=*pp;uint64_t n=p.n,stride=uint64_t(p.ny)*uint64_t(p.nz);
+    unsigned cbegin=unsigned(uint64_t(x_begin)*stride),cend=unsigned(uint64_t(x_end)*stride);
+    if(n>0x1fffffffu||!mf_v2_enough(flux_initial,n*24)||!mf_v2_enough(flux_stage,n*24)||!mf_v2_enough(state,n*24)||!mf_v2_enough(out,n*24)||!mf_v2_enough(phi0,n*4)||!mf_v2_enough(phi1,n*4)||!mf_v2_enough(kick_work,n*4)||!mf_v2_enough(flags,n*4))return false;
+    return mc_launch_mc_gravity_compatible_slab(ctx,flux_initial,flux_stage,state,phi0,phi1,kick_work,out,flags,p,cbegin,cend)&&mf_v2_status_ok_range(ctx,flags,cbegin,cend);
+}
+
+extern "C" bool manifold_gravity_kick_slab(ManifoldContext* ctx,ManifoldBuffer* state,ManifoldBuffer* acceleration,ManifoldBuffer* flags,const MFHydroParamsV2* pp,unsigned x_begin,unsigned x_end){
+    if(!pp||!mf_hydro_params_valid(*pp)||x_begin>=x_end||x_end>pp->nx||!mc_buffers(ctx,{state,acceleration,flags}))return false;
+    auto p=*pp;uint64_t n=p.n,stride=uint64_t(p.ny)*uint64_t(p.nz);
+    unsigned cbegin=unsigned(uint64_t(x_begin)*stride),cend=unsigned(uint64_t(x_end)*stride);
+    if(n>0x1fffffffu||!mf_v2_enough(state,n*24)||!mf_v2_enough(acceleration,n*12)||!mf_v2_enough(flags,n*4))return false;
+    return mc_launch_mc_gravity_kick_slab(ctx,state,acceleration,flags,p,cbegin,cend)&&mf_v2_status_ok_range(ctx,flags,cbegin,cend);
+}
+
+extern "C" bool manifold_poisson_init_slab(ManifoldContext* ctx,ManifoldBuffer* state_padded,ManifoldBuffer* spectrum,ManifoldBuffer* flags,const MFHydroParamsV2* interior,float G,unsigned halo){
+    if(!interior||!mf_hydro_params_valid(*interior)||!MF_FINITE(G)||G<0||!mc_buffers(ctx,{state_padded,spectrum,flags}))return false;
+    auto p=*interior;uint64_t n=p.n,padded_n=uint64_t(p.nx+2*halo)*p.ny*p.nz;
+    if(!mf_v2_enough(state_padded,padded_n*24)||!mf_v2_enough(spectrum,n*8)||!mf_v2_enough(flags,n*4))return false;
+    return mc_launch_mc_poisson_init_slab(ctx,state_padded,spectrum,flags,p,G,halo)&&mf_v2_status_ok(ctx,flags,p.n);
+}
+
+extern "C" bool manifold_poisson_axis(ManifoldContext* ctx,ManifoldBuffer* spectrum,ManifoldBuffer* flags,const MFHydroParamsV2* pp,unsigned axis,int sign){
+    if(!pp||!mf_hydro_params_valid(*pp)||axis>=3||(sign!=-1&&sign!=1)||!mc_buffers(ctx,{spectrum,flags}))return false;
+    auto p=*pp;uint64_t n=p.n;
+    if(!mf_v2_enough(spectrum,n*8)||!mf_v2_enough(flags,n*4))return false;
+    unsigned len=mc_line_length(axis,p);
+    if(len<=1)return true;
+    unsigned w=mr_workspace(len);if(!w)return false;
+    uint64_t words=uint64_t(p.n/len)*w;
+    if(words>UINT32_MAX||words>SIZE_MAX/sizeof(MRComplex))return false;
+    ManifoldBuffer* work=manifold_create_buffer(ctx,words*sizeof(MRComplex),nullptr);
+    if(!work)return false;
+    bool ok=mc_launch_mc_poisson_axis(ctx,spectrum,work,p,axis,sign,w)&&mf_v2_sync(ctx);
+    manifold_destroy_buffer(work);
+    return ok;
+}
+
+extern "C" bool manifold_poisson_spectral_pencils(ManifoldContext* ctx,ManifoldBuffer* spectrum,ManifoldBuffer* flags,unsigned nx_global,unsigned ny_global,unsigned nz_global,float dx,unsigned yz_begin,unsigned yz_count){
+    if(!nx_global||!ny_global||!nz_global||!MF_FINITE(dx)||dx<=0||!mc_buffers(ctx,{spectrum,flags}))return false;
+    if(!yz_count)return true;
+    uint64_t total=uint64_t(nx_global)*yz_count;
+    if(total>0x1fffffffu||!mf_v2_enough(spectrum,total*8)||!mf_v2_enough(flags,total*4))return false;
+    manifold_clear_field(ctx,flags);
+    return mc_launch_mc_poisson_spectral_pencils(ctx,spectrum,flags,nx_global,ny_global,nz_global,dx,yz_begin,yz_count)&&mf_v2_status_ok(ctx,flags,unsigned(total));
+}
+
+extern "C" bool manifold_poisson_export_slab(ManifoldContext* ctx,ManifoldBuffer* spectrum,ManifoldBuffer* phi_padded,ManifoldBuffer* flags,const MFHydroParamsV2* interior,unsigned halo){
+    if(!interior||!mf_hydro_params_valid(*interior)||!mc_buffers(ctx,{spectrum,phi_padded,flags}))return false;
+    auto p=*interior;uint64_t n=p.n,padded_n=uint64_t(p.nx+2*halo)*p.ny*p.nz;
+    if(!mf_v2_enough(spectrum,n*8)||!mf_v2_enough(phi_padded,padded_n*4)||!mf_v2_enough(flags,n*4))return false;
+    return mc_launch_mc_poisson_export_slab(ctx,spectrum,phi_padded,flags,p,halo)&&mf_v2_status_ok(ctx,flags,p.n);
+}
+
+extern "C" bool manifold_poisson_grad_slab(ManifoldContext* ctx,ManifoldBuffer* phi_padded,ManifoldBuffer* acceleration,ManifoldBuffer* flags,const MFHydroParamsV2* padded,unsigned x_begin,unsigned x_end){
+    if(!padded||!mf_hydro_params_valid(*padded)||x_begin>=x_end||x_end>padded->nx||!mc_buffers(ctx,{phi_padded,acceleration,flags}))return false;
+    auto p=*padded;uint64_t n=p.n,stride=uint64_t(p.ny)*uint64_t(p.nz);
+    unsigned cbegin=unsigned(uint64_t(x_begin)*stride),cend=unsigned(uint64_t(x_end)*stride);
+    if(!mf_v2_enough(phi_padded,n*4)||!mf_v2_enough(acceleration,n*12)||!mf_v2_enough(flags,n*4))return false;
+    return mc_launch_mc_poisson_grad_slab(ctx,phi_padded,acceleration,flags,p,cbegin,cend)&&mf_v2_status_ok_range(ctx,flags,cbegin,cend);
+}
+
+extern "C" bool manifold_project_modes_slab(ManifoldContext* ctx,ManifoldBuffer* mode_real,ManifoldBuffer* mode_imag,ManifoldBuffer* anchor_pos,ManifoldBuffer* anchor_weight,ManifoldBuffer* psi_re,ManifoldBuffer* psi_im,unsigned anchors_per_mode,unsigned num_modes,unsigned x_offset,unsigned nx_local,unsigned nx_global,unsigned ny,unsigned nz,unsigned halo,float dx,float sigma){
+    if(!num_modes||!anchors_per_mode||!nx_local||!nx_global||!ny||!nz||!MF_FINITE(dx)||dx<=0||!MF_FINITE(sigma)||sigma<0||!mc_buffers(ctx,{mode_real,mode_imag,anchor_pos,anchor_weight,psi_re,psi_im}))return false;
+    uint64_t ma=uint64_t(num_modes)*anchors_per_mode,padded_n=uint64_t(nx_local+2*halo)*ny*nz;
+    if(!mf_v2_enough(mode_real,uint64_t(num_modes)*4)||!mf_v2_enough(mode_imag,uint64_t(num_modes)*4)||
+       !mf_v2_enough(anchor_pos,ma*12)||!mf_v2_enough(anchor_weight,ma*4)||
+       !mf_v2_enough(psi_re,padded_n*4)||!mf_v2_enough(psi_im,padded_n*4))return false;
+    return mc_launch_mc_project_modes_slab(ctx,mode_real,mode_imag,anchor_pos,anchor_weight,psi_re,psi_im,num_modes,anchors_per_mode,x_offset,nx_local,nx_global,ny,nz,halo,dx,sigma)&&mf_v2_sync(ctx);
+}
+
+extern "C" bool manifold_remap_slab_rows(ManifoldContext* ctx,ManifoldBuffer* state,ManifoldBuffer* pos,ManifoldBuffer* columns,ManifoldBuffer* rows,ManifoldBuffer* cell_flags,ManifoldBuffer* active,unsigned active_count,unsigned np,const MFHydroParamsV2* padded,unsigned x_offset,unsigned halo,unsigned nx_global,float width,float mass_scale){
+    if(!padded||!mf_hydro_params_valid(*padded)||!nx_global||!np||np>0x1fffffffu||!MF_FINITE(width)||width<=0||!MF_FINITE(mass_scale)||mass_scale<=0||!mc_buffers(ctx,{state,pos,columns,rows,cell_flags,active}))return false;
+    uint64_t n=padded->n;
+    if(!mf_v2_enough(state,n*24)||!mf_v2_enough(pos,uint64_t(np)*12)||!mf_v2_enough(columns,uint64_t(np)*8)||!mf_v2_enough(rows,n*8)||!mf_v2_enough(cell_flags,n*4))return false;
+    if(!active_count)return true;
+    if(!mf_v2_enough(active,uint64_t(active_count)*4))return false;
+    manifold_clear_field(ctx,cell_flags);
+    return mc_launch_mc_remap_slab_rows(ctx,state,pos,columns,rows,cell_flags,active,active_count,np,*padded,x_offset,halo,nx_global,width,mass_scale)&&mf_v2_status_ok(ctx,cell_flags,padded->n);
+}
+
+extern "C" bool manifold_remap_slab_col_partial(ManifoldContext* ctx,ManifoldBuffer* state,ManifoldBuffer* pos,ManifoldBuffer* rows,ManifoldBuffer* partial_out,ManifoldBuffer* peak_vel_out,ManifoldBuffer* flags,ManifoldBuffer* active,unsigned active_count,unsigned np,const MFHydroParamsV2* padded,unsigned x_offset,unsigned halo,unsigned nx_global,float width,float mass_scale){
+    if(!padded||!mf_hydro_params_valid(*padded)||!nx_global||!np||np>0x1fffffffu||!MF_FINITE(width)||width<=0||!MF_FINITE(mass_scale)||mass_scale<=0||!mc_buffers(ctx,{state,pos,rows,partial_out,peak_vel_out,flags,active}))return false;
+    uint64_t n=padded->n;
+    if(!mf_v2_enough(state,n*24)||!mf_v2_enough(pos,uint64_t(np)*12)||!mf_v2_enough(rows,n*8)||!mf_v2_enough(partial_out,uint64_t(np)*16)||!mf_v2_enough(peak_vel_out,uint64_t(np)*12)||!mf_v2_enough(flags,uint64_t(np)*4))return false;
+    if(active_count&&!mf_v2_enough(active,uint64_t(active_count)*4))return false;
+    return mc_launch_mc_remap_slab_col_partial(ctx,state,pos,rows,partial_out,peak_vel_out,flags,np,*padded,x_offset,halo,nx_global,width,mass_scale,active,active_count)&&mf_v2_status_ok(ctx,flags,np);
+}
+
+extern "C" bool manifold_remap_slab_residual(ManifoldContext* ctx,ManifoldBuffer* state,ManifoldBuffer* pos,ManifoldBuffer* rows,ManifoldBuffer* columns,ManifoldBuffer* residual,ManifoldBuffer* cell_flags,ManifoldBuffer* active,unsigned active_count,unsigned np,const MFHydroParamsV2* padded,unsigned x_offset,unsigned halo,unsigned nx_global,float width,float mass_scale,float* worst_out){
+    if(!worst_out||!padded||!mf_hydro_params_valid(*padded)||!nx_global||!np||np>0x1fffffffu||!MF_FINITE(width)||width<=0||!MF_FINITE(mass_scale)||mass_scale<=0||!mc_buffers(ctx,{state,pos,rows,columns,residual,cell_flags,active}))return false;
+    *worst_out=0;
+    if(!active_count)return true;
+    uint64_t n=padded->n;
+    if(!mf_v2_enough(state,n*24)||!mf_v2_enough(pos,uint64_t(np)*12)||!mf_v2_enough(rows,n*8)||!mf_v2_enough(columns,uint64_t(np)*8)||!mf_v2_enough(residual,n*4)||!mf_v2_enough(cell_flags,n*4)||!mf_v2_enough(active,uint64_t(active_count)*4))return false;
+    manifold_clear_field(ctx,cell_flags);
+    if(!mc_launch_mc_remap_slab_residual(ctx,state,pos,rows,columns,residual,cell_flags,active,active_count,np,*padded,x_offset,halo,nx_global,width,mass_scale)||!mf_v2_sync(ctx))return false;
+    auto cf=static_cast<const unsigned*>(manifold_get_buffer_pointer(cell_flags));
+    auto res=static_cast<const float*>(manifold_get_buffer_pointer(residual));
+    auto act=static_cast<const unsigned*>(manifold_get_buffer_pointer(active));
+    if(!cf||!res||!act)return false;
+    float worst=0;
+    for(unsigned k=0;k<active_count;++k){unsigned c=act[k];if(cf[c])return false;worst=std::max(worst,res[c]);}
+    *worst_out=worst;
+    return true;
+}
+
+extern "C" bool manifold_remap_slab_moments1(ManifoldContext* ctx,ManifoldBuffer* state,ManifoldBuffer* pos,ManifoldBuffer* rows,ManifoldBuffer* ls_global,ManifoldBuffer* ref_vel,ManifoldBuffer* out_moments,ManifoldBuffer* flags,ManifoldBuffer* active,unsigned active_count,unsigned np,const MFHydroParamsV2* padded,unsigned x_offset,unsigned halo,unsigned nx_global,float width,float mass_scale){
+    if(!padded||!mf_hydro_params_valid(*padded)||!nx_global||!np||np>0x1fffffffu||!MF_FINITE(width)||width<=0||!MF_FINITE(mass_scale)||mass_scale<=0||!mc_buffers(ctx,{state,pos,rows,ls_global,ref_vel,out_moments,flags,active}))return false;
+    uint64_t n=padded->n;
+    if(!mf_v2_enough(state,n*24)||!mf_v2_enough(pos,uint64_t(np)*12)||!mf_v2_enough(rows,n*8)||!mf_v2_enough(ls_global,uint64_t(np)*16)||!mf_v2_enough(ref_vel,uint64_t(np)*12)||!mf_v2_enough(out_moments,uint64_t(np)*20)||!mf_v2_enough(flags,uint64_t(np)*4))return false;
+    if(active_count&&!mf_v2_enough(active,uint64_t(active_count)*4))return false;
+    return mc_launch_mc_remap_slab_moments1(ctx,state,pos,rows,ls_global,ref_vel,out_moments,flags,np,*padded,x_offset,halo,nx_global,width,mass_scale,active,active_count)&&mf_v2_status_ok(ctx,flags,np);
+}
+
+extern "C" bool manifold_remap_slab_moments2(ManifoldContext* ctx,ManifoldBuffer* state,ManifoldBuffer* pos,ManifoldBuffer* rows,ManifoldBuffer* ls_global,ManifoldBuffer* ref_vel,ManifoldBuffer* delta_vel,ManifoldBuffer* phi0,ManifoldBuffer* phi1,ManifoldBuffer* at_particle,ManifoldBuffer* out_var_work,ManifoldBuffer* flags,ManifoldBuffer* active,unsigned active_count,unsigned np,const MFHydroParamsV2* padded,unsigned x_offset,unsigned halo,unsigned nx_global,float width,float mass_scale,unsigned gravity_enabled){
+    if(!padded||!mf_hydro_params_valid(*padded)||!nx_global||!np||np>0x1fffffffu||!MF_FINITE(width)||width<=0||!MF_FINITE(mass_scale)||mass_scale<=0||!mc_buffers(ctx,{state,pos,rows,ls_global,ref_vel,delta_vel,out_var_work,flags,active}))return false;
+    uint64_t n=padded->n;
+    if(!mf_v2_enough(state,n*24)||!mf_v2_enough(pos,uint64_t(np)*12)||!mf_v2_enough(rows,n*8)||!mf_v2_enough(ls_global,uint64_t(np)*16)||!mf_v2_enough(ref_vel,uint64_t(np)*12)||!mf_v2_enough(delta_vel,uint64_t(np)*12)||!mf_v2_enough(out_var_work,uint64_t(np)*8)||!mf_v2_enough(flags,uint64_t(np)*4))return false;
+    if(active_count&&!mf_v2_enough(active,uint64_t(active_count)*4))return false;
+    ManifoldBuffer* p0=gravity_enabled?phi0:pos,*p1=gravity_enabled?phi1:pos,*ap=gravity_enabled?at_particle:pos;
+    if(gravity_enabled&&(!mc_buffers(ctx,{phi0,phi1,at_particle,out_var_work,flags})||!mf_v2_enough(phi0,n*4)||!mf_v2_enough(phi1,n*4)||!mf_v2_enough(at_particle,uint64_t(np)*4)))return false;
+    return mc_launch_mc_remap_slab_moments2(ctx,state,pos,rows,ls_global,ref_vel,delta_vel,p0,p1,ap,out_var_work,flags,np,*padded,x_offset,halo,nx_global,width,mass_scale,gravity_enabled,active,active_count)&&mf_v2_status_ok(ctx,flags,np);
+}
+
+extern "C" bool manifold_gravity_remap_phi_sample(ManifoldContext* ctx,ManifoldBuffer* pos_local,ManifoldBuffer* phi0,ManifoldBuffer* phi1,ManifoldBuffer* at_particle_out,ManifoldBuffer* flags,unsigned np,const MFHydroParamsV2* padded){
+    if(!padded||!mf_hydro_params_valid(*padded)||np>0x1fffffffu||!mc_buffers(ctx,{pos_local,phi0,phi1,at_particle_out,flags}))return false;
+    if(!np)return true;
+    uint64_t n=padded->n;
+    if(!mf_v2_enough(pos_local,uint64_t(np)*12)||!mf_v2_enough(phi0,n*4)||!mf_v2_enough(phi1,n*4)||!mf_v2_enough(at_particle_out,uint64_t(np)*4)||!mf_v2_enough(flags,uint64_t(np)*4))return false;
+    return mc_launch_mc_gravity_remap_phi_sample(ctx,pos_local,phi0,phi1,at_particle_out,flags,np,*padded)&&mf_v2_status_ok(ctx,flags,np);
 }

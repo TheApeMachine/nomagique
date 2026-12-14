@@ -215,9 +215,20 @@ extern "C"
     } GasGridParams;
 
     // ----------------------------------------------------------------------------
-    // Lifecycle & Context Management
+    // Device Discovery & Lifecycle
     // ----------------------------------------------------------------------------
+    typedef struct
+    {
+        int32_t id;
+        char name[128];
+        uint64_t memory_bytes;
+        uint32_t compute_units;
+    } ManifoldDeviceInfo;
+
+    int32_t manifold_device_count(void);
+    bool manifold_device_info(int32_t device, ManifoldDeviceInfo *out);
     ManifoldContext *manifold_create_context(const char *metallib_path);
+    ManifoldContext *manifold_create_context_device(int32_t device, const char *metallib_path);
     void manifold_destroy_context(ManifoldContext *ctx);
     void manifold_synchronize(ManifoldContext *ctx);
     bool manifold_synchronize_checked(ManifoldContext *ctx);
@@ -548,6 +559,27 @@ extern "C"
         SpectralModeParams prm,
         GPEParams gp,
         ManifoldBuffer *extra_potential, ManifoldBuffer *metric_volume);
+
+    void manifold_coherence_gpe_step_geometry_ledger(
+        ManifoldContext *ctx,
+        ManifoldBuffer *osc_phase,
+        ManifoldBuffer *osc_omega,
+        ManifoldBuffer *osc_amp,
+        ManifoldBuffer *carrier_real,
+        ManifoldBuffer *carrier_imag,
+        ManifoldBuffer *carrier_omega,
+        ManifoldBuffer *carrier_gate_width,
+        ManifoldBuffer *kinetic_real,
+        ManifoldBuffer *kinetic_imag,
+        ManifoldBuffer *carrier_anchor_idx,
+        ManifoldBuffer *carrier_anchor_weight,
+        ManifoldBuffer *accums,
+        ManifoldBuffer *num_carriers_snapshot,
+        ManifoldBuffer *particle_pos,
+        SpectralModeParams prm,
+        GPEParams gp,
+        ManifoldBuffer *extra_potential, ManifoldBuffer *metric_volume,
+        ManifoldBuffer *wave_ledger);
 
     void manifold_coherence_update_oscillator_phases(
         ManifoldContext *ctx,

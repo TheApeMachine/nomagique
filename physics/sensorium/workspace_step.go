@@ -16,7 +16,8 @@ func (fluid *workspace) step() (Reading, error) {
 	if err := fluid.validateInputs(); err != nil {
 		return Reading{}, err
 	}
-	rollback := fluid.snapshotPhysics()
+	rollback := fluid.checkpoints.beginStep(fluid)
+	defer fluid.checkpoints.endStep()
 	request := fluid.rates.deltaT
 	defer func() { fluid.rates.deltaT = request }()
 	_, _, e, _, _ := fluid.particleTotals()
@@ -29,6 +30,8 @@ func (fluid *workspace) step() (Reading, error) {
 	fluid.health = PhysicsHealth{UnresolvedCoupling: true}
 	fluid.health.Sources.GravityFieldEnergy = priorGravity
 	fluid.health.Sources.ExogenousParticleEnergy = injected
+	fluid.checkpoints.invalidate()
+	fluid.stability.clearBooking()
 	// No external elapsed-time interval is being integrated here. Return a
 	// visible state after one stability-limited numerical interval, instead of
 	// withholding it until a grid-derived macro request has consumed many steps.
@@ -37,21 +40,13 @@ func (fluid *workspace) step() (Reading, error) {
 		rollback()
 		return Reading{}, err
 	}
-	firstLimit := true
-	limit := func() (float64, error) {
-		if firstLimit {
-			firstLimit = false
-			return bound, nil
-		}
-		return fluid.stabilityLimit()
-	}
 	// The controller integrates an exact float32 interval. Round the chosen
 	// interval down here too, so conversion cannot create a tiny second step.
 	interval := float32(math.Min(request, bound))
 	if float64(interval) > math.Min(request, bound) {
 		interval = math.Nextafter32(interval, 0)
 	}
-	h, err := advanceCoupled(float64(interval), fluid.physics, fluid.snapshotPhysics, limit, func(dt float32) error {
+	h, err := advanceCoupled(float64(interval), fluid.physics, fluid.snapshotPhysics, fluid.stabilityLimit, func(dt float32) error {
 		fluid.rates.deltaT = float64(dt)
 		if fluid.physics.Contacts.Enabled {
 			if err := fluid.contactKick(.5 * dt); err != nil {
@@ -130,7 +125,12 @@ func (fluid *workspace) gatherPilotWave() error {
 	fluid.engine.Synchronize()
 	x, v, guide, old, m, report := fluid.pos.Float32Slice(), fluid.vel.Float32Slice(), fluid.velOut.Float32Slice(), fluid.pilotPrevious.Float32Slice(), fluid.mass.Float32Slice(), fluid.pilotReport.Float32Slice()
 	h := PilotHealth{MinDensity: math.MaxFloat64}
-	density := make([]float64, n)
+	var density []float64
+	if cap(fluid.coherence.pilotDensity) >= n {
+		density = fluid.coherence.pilotDensity[:n]
+	} else {
+		density = make([]float64, n)
+	}
 	for i := range n {
 		var work, speed2 float64
 		for a := range 3 {
@@ -173,6 +173,8 @@ func (fluid *workspace) gatherPilotWave() error {
 		h.DensityMedian = sampleQuantile(density, .5)
 	}
 	fluid.health.Pilot = h
+	fluid.stability.invalidate()
+	fluid.checkpoints.invalidate()
 	return nil
 }
 
@@ -229,6 +231,7 @@ func (fluid *workspace) projectSpatialWave() error {
 		copy(fluid.psiStartIm.UInt32Slice(), fluid.psiIm.UInt32Slice())
 		fluid.waveProjectionReady = true
 	}
+	fluid.checkpoints.invalidate()
 	return nil
 }
 
@@ -247,84 +250,11 @@ func wrapIndex(index, extent int) int {
 }
 
 func (fluid *workspace) meanHeads() {
-	fluid.engine.Synchronize()
-	modes := int(fluid.domain.MaxModes)
-	real := fluid.psiModeReal.Float32Slice()
-	imag := fluid.psiModeImag.Float32Slice()
-	heads := make([][]float32, spectralHeads)
-	headImag := make([][]float32, spectralHeads)
-
-	for head := range spectralHeads {
-		heads[head] = fluid.psiRealHeads[head].Float32Slice()
-		headImag[head] = fluid.psiImagHeads[head].Float32Slice()
-	}
-
-	scale := float32(spectralHeads)
-
-	for mode := range modes {
-		var sumRe, sumIm float32
-
-		for head := range spectralHeads {
-			sumRe += heads[head][mode]
-			sumIm += headImag[head][mode]
-		}
-
-		real[mode] = sumRe / scale
-		imag[mode] = sumIm / scale
-	}
+	fluid.coherence.meanHeads(fluid)
 }
 
 func (fluid *workspace) seedModeAnchors() {
-	modes := int(fluid.domain.MaxModes)
-	domega := fluid.domain.binWidth()
-	idx := fluid.anchorIdx.Int32Slice()
-	weight := fluid.anchorWeight.Float32Slice()
-	fillInt32(idx, -1)
-
-	for index := range weight {
-		weight[index] = 0
-	}
-
-	if fluid.particles == 0 || !(domega > 0) {
-		return
-	}
-
-	omega := fluid.omega.Float32Slice()
-	amp := fluid.amp.Float32Slice()
-	omegaMin := fluid.domain.OmegaMin
-	buckets := make([][]int, modes)
-
-	for particle := 0; particle < fluid.particles; particle++ {
-		bin := max(int(math.Round((float64(omega[particle])-omegaMin)/domega)), 0)
-
-		if bin >= modes {
-			bin = modes - 1
-		}
-
-		buckets[bin] = append(buckets[bin], particle)
-	}
-
-	for mode, members := range buckets {
-		if len(members) == 0 {
-			continue
-		}
-
-		sort.Slice(members, func(left, right int) bool {
-			return amp[members[left]] > amp[members[right]]
-		})
-		chosen := members
-
-		if len(chosen) > modeAnchors {
-			chosen = chosen[:modeAnchors]
-		}
-
-		base := mode * modeAnchors
-
-		for slot, particle := range chosen {
-			idx[base+slot] = int32(particle)
-			weight[base+slot] = amp[particle]
-		}
-	}
+	fluid.coherence.seedAnchors(fluid)
 }
 
 func (fluid *workspace) planckExchange() error {
@@ -344,169 +274,15 @@ func (fluid *workspace) planckExchange() error {
 		e[i] = e1
 		a[i] = float32(math.Sqrt(float64(e1)))
 	}
+	fluid.stability.invalidate()
+	fluid.checkpoints.invalidate()
 	return nil
 }
 
 func isPositiveFinite(value float64) bool { return value > 0 && finite(value) }
 
 func (fluid *workspace) waveStep() error {
-	dt := float32(fluid.rates.deltaT)
-	modes := int(fluid.domain.MaxModes)
-	sigma, err := fluid.spatialSigma()
-	if err != nil {
-		return err
-	}
-	// No unbounded truncation of weak couplings or normalized drive.
-	weightFloor := float32(0)
-	anchorEps := float32(math.Sqrt(1.0 / float64(uint32(1)<<23)))
-	gateMin := float32(fluid.domain.linewidthMin())
-	gateMax := float32(fluid.domain.linewidthMax())
-	fluid.writeCouplingAmp()
-	heat := fluid.heat.Float32Slice()
-	phase := fluid.phase.Float32Slice()
-	headHeat := fluid.headHeat.Float32Slice()
-	headPhase := fluid.headPhase.Float32Slice()
-	budget := 1 / float32(spectralHeads)
-	originalHeat := append([]float32(nil), heat[:fluid.particles]...)
-	spent := make([]float64, fluid.particles)
-	fluid.health.Wave = WaveHealth{}
-	fluid.reciprocalForce.Zero()
-	effective := fluid.reciprocalAmplitude.Float32Slice()
-	amplitudes := fluid.couplingAmp.Float32Slice()
-	for i := 0; i < fluid.particles; i++ {
-		// Same float32 operation order as mc_coupling_budget. This does not
-		// debit heat a second time; it freezes the interaction's coefficient.
-		required := ((float32(fluid.rates.metabolicRate) * dt) * amplitudes[i]) * amplitudes[i]
-		available := originalHeat[i] * budget
-		if !finite(float64(required)) || required < 0 {
-			return &CoupledStepError{"reciprocal coefficient", i, false, "invalid budget"}
-		}
-		fraction := float32(1)
-		if required > 0 {
-			fraction = min(required, available) / required
-		}
-		effective[i] = amplitudes[i] * float32(math.Sqrt(float64(fraction)))
-	}
-
-	// Step each spectral head independently under the GPE
-	for head := range spectralHeads {
-		offset := float64(head) * (2 * math.Pi) / float64(spectralHeads)
-		fluid.accums.Zero()
-
-		for particle := 0; particle < fluid.particles; particle++ {
-			headHeat[particle] = originalHeat[particle] * budget
-			headPhase[particle] = float32(wrapPhase(float64(phase[particle]) + offset))
-		}
-
-		fluid.engine.CoherenceAccumulateForces(
-			fluid.headPhase, fluid.omega, fluid.couplingAmp, fluid.pos,
-			fluid.omegaLattice, fluid.gateWidth, fluid.anchorIdx, fluid.anchorWeight,
-			fluid.accums, fluid.binStarts, fluid.binnedIdx, fluid.binParams,
-			modes,
-			fluid.headHeat,
-			fluid.particles,
-			fluid.numCarriers,
-			modes,
-			dt,
-			float32(fluid.rates.metabolicRate),
-			gateMin, gateMax, weightFloor,
-			float32(sigma),
-		)
-
-		fluid.engine.Synchronize()
-		oldReal := append([]float32(nil), fluid.psiRealHeads[head].Float32Slice()[:modes]...)
-		oldImag := append([]float32(nil), fluid.psiImagHeads[head].Float32Slice()[:modes]...)
-		copy(fluid.reciprocalOldRe.Float32Slice(), oldReal)
-		copy(fluid.reciprocalOldIm.Float32Slice(), oldImag)
-		fluid.engine.CoherenceGPEStep(
-			fluid.headPhase, fluid.omega, fluid.couplingAmp,
-			fluid.psiRealHeads[head], fluid.psiImagHeads[head],
-			fluid.omegaLattice, fluid.gateWidth,
-			fluid.kineticReal, fluid.kineticImag,
-			fluid.anchorIdx, fluid.anchorWeight, fluid.accums,
-			fluid.numCarriers, fluid.pos,
-			fluid.spectralPotential,
-			fluid.particles, modes,
-			dt,
-			float32(fluid.physics.Units.Hbar), float32(massEff),
-			float32(fluid.rates.gInteraction),
-			float32(fluid.rates.energyDecay),
-			0,
-			float32(fluid.domain.invDomega2()),
-			fluid.rngSeed+uint32(head),
-			anchorEps,
-			0,
-			float32(fluid.rates.metabolicRate),
-			gateMin, gateMax, weightFloor, float32(sigma),
-			fluid.spectralMetric,
-		)
-
-		fluid.engine.Synchronize()
-
-		if err := fluid.engine.ReadWaveLedger(fluid.waveLedger, modes); err != nil {
-			return err
-		}
-		if err := fluid.engine.ReciprocalHead(fluid.pos, fluid.coherencePosition, fluid.reciprocalAmplitude, fluid.omega, fluid.omegaLattice, fluid.gateWidth, fluid.anchorIdx, fluid.anchorWeight, fluid.reciprocalOldRe, fluid.reciprocalOldIm, fluid.waveLedger, fluid.reciprocalForce, fluid.reciprocalPotential, fluid.reciprocalStatus, fluid.particles, modes, modeAnchors, float32(sigma), float32(fluid.domain.binWidth()), fluid.hydroParams(dt)); err != nil {
-			return err
-		}
-		if err := fluid.accountWaveHead(head, oldReal, oldImag); err != nil {
-			return err
-		}
-		for i := 0; i < fluid.particles; i++ {
-			supplied := float64(originalHeat[i] * budget)
-			remaining := float64(headHeat[i])
-			if !finite(remaining) || remaining < 0 || remaining > supplied {
-				return &CoupledStepError{"coherence heat budget", i, false, fmt.Sprintf("budget=%g remaining=%g", supplied, remaining)}
-			}
-			spent[i] += supplied - remaining
-		}
-		fluid.rngSeed++
-	}
-
-	for i := 0; i < fluid.particles; i++ {
-		remaining, err := debitHeadBudget(originalHeat[i], spent[i])
-		if err != nil {
-			return &CoupledStepError{"head reconciliation", i, false, err.Error()}
-		}
-		fluid.health.Sources.CouplingHeatExport += float64(originalHeat[i]) - float64(remaining)
-		if err := fluid.materialWork(i, float64(remaining)-float64(heat[i])); err != nil {
-			return err
-		}
-		heat[i] = remaining
-	}
-	if err := fluid.applyCoherenceImpulse(dt); err != nil {
-		return err
-	}
-	copy(fluid.coherencePosition.Float32Slice(), fluid.pos.Float32Slice())
-	// 1. Average across all spectral heads into psiModeReal & psiModeImag
-	fluid.meanHeads()
-
-	// 2. Apply resonance torque to pull particle phases towards resonant modes
-	fluid.engine.CoherenceUpdateOscillatorPhases(
-		fluid.phase, fluid.omega, fluid.amp,
-		fluid.psiModeReal, fluid.psiModeImag, fluid.omegaLattice, fluid.gateWidth,
-		fluid.anchorIdx, fluid.anchorWeight, fluid.numCarriers,
-		fluid.particles, modes,
-		dt,
-		1.0, // coupling scale
-		gateMin, gateMax,
-		fluid.binStarts, fluid.binnedIdx, fluid.binParams,
-		modes,
-		fluid.pos,
-		float32(sigma),
-		float32(fluid.rates.metabolicRate),
-		weightFloor,
-	)
-	fluid.engine.Synchronize()
-	for i, value := range phase[:fluid.particles] {
-		if !finite(float64(value)) {
-			return &CoupledStepError{"phase synchronization", i, true, "nonfinite phase"}
-		}
-	}
-	if err := fluid.engine.ReadPhaseLedger(fluid.phaseLedger, fluid.particles); err != nil {
-		return err
-	}
-	return fluid.accountPhase()
+	return fluid.coherence.step(fluid)
 }
 
 // Canonical oscillator coordinate: A=sqrt(Eosc). There is no unexplained
@@ -579,74 +355,42 @@ func (fluid *workspace) observe() Reading {
 			for x := range gx {
 				cell := x + gx*(y+gy*z)
 				density := float64(rho[cell])
-				ux, uy, uz := 0.0, 0.0, 0.0
-
-				if density != 0 {
-					ux = float64(mom[cell*3+0]) / density
-					uy = float64(mom[cell*3+1]) / density
-					uz = float64(mom[cell*3+2]) / density
-				}
-
-				speed2 += ux*ux + uy*uy + uz*uz
 				xp := (x + 1) % gx
 				xm := (x - 1 + gx) % gx
 				yp := (y + 1) % gy
 				ym := (y - 1 + gy) % gy
 				zp := (z + 1) % gz
 				zm := (z - 1 + gz) % gz
+				cXP := xp + gx*(y+gy*z)
+				cXM := xm + gx*(y+gy*z)
+				cYP := x + gx*(yp+gy*z)
+				cYM := x + gx*(ym+gy*z)
+				cZP := x + gx*(y+gy*zp)
+				cZM := x + gx*(y+gy*zm)
 
-				divAbs += math.Abs((cellVelocity(
-					rho, mom, xp, y, z, gx, gy, 0,
-				) - cellVelocity(
-					rho, mom, xm, y, z, gx, gy, 0,
-				) + cellVelocity(
-					rho, mom, x, yp, z, gx, gy, 1,
-				) - cellVelocity(
-					rho, mom, x, ym, z, gx, gy, 1,
-				) + cellVelocity(
-					rho, mom, x, y, zp, gx, gy, 2,
-				) - cellVelocity(
-					rho, mom, x, y, zm, gx, gy, 2,
-				)) / (2 * dx))
+				if density == 0 && rho[cXP] == 0 && rho[cXM] == 0 && rho[cYP] == 0 && rho[cYM] == 0 && rho[cZP] == 0 && rho[cZM] == 0 &&
+					energy[cXP] == 0 && energy[cXM] == 0 && energy[cYP] == 0 && energy[cYM] == 0 && energy[cZP] == 0 && energy[cZM] == 0 {
+					continue
+				}
 
-				px := cellPressure(
-					energy, xp, y, z, gx, gy, gamma,
-				) - cellPressure(
-					energy, xm, y, z, gx, gy, gamma,
-				)
+				if density != 0 {
+					ux := float64(mom[cell*3+0]) / density
+					uy := float64(mom[cell*3+1]) / density
+					uz := float64(mom[cell*3+2]) / density
+					speed2 += ux*ux + uy*uy + uz*uz
+				}
 
-				py := cellPressure(
-					energy, x, yp, z, gx, gy, gamma,
-				) - cellPressure(
-					energy, x, ym, z, gx, gy, gamma,
-				)
+				dudx := (cellVelocity(rho, mom, xp, y, z, gx, gy, 0) - cellVelocity(rho, mom, xm, y, z, gx, gy, 0)) / (2 * dx)
+				dvdy := (cellVelocity(rho, mom, x, yp, z, gx, gy, 1) - cellVelocity(rho, mom, x, ym, z, gx, gy, 1)) / (2 * dx)
+				dwdz := (cellVelocity(rho, mom, x, y, zp, gx, gy, 2) - cellVelocity(rho, mom, x, y, zm, gx, gy, 2)) / (2 * dx)
 
-				pz := cellPressure(
-					energy, x, y, zp, gx, gy, gamma,
-				) - cellPressure(
-					energy, x, y, zm, gx, gy, gamma,
-				)
+				divAbs += math.Abs(dudx + dvdy + dwdz)
+
+				px := cellPressure(energy, xp, y, z, gx, gy, gamma) - cellPressure(energy, xm, y, z, gx, gy, gamma)
+				py := cellPressure(energy, x, yp, z, gx, gy, gamma) - cellPressure(energy, x, ym, z, gx, gy, gamma)
+				pz := cellPressure(energy, x, y, zp, gx, gy, gamma) - cellPressure(energy, x, y, zm, gx, gy, gamma)
 
 				press2 += (px*px + py*py + pz*pz) / (4 * dx * dx)
-
-				dudx := (cellVelocity(
-					rho, mom, xp, y, z, gx, gy, 0,
-				) - cellVelocity(
-					rho, mom, xm, y, z, gx, gy, 0,
-				)) / (2 * dx)
-
-				dvdy := (cellVelocity(
-					rho, mom, x, yp, z, gx, gy, 1,
-				) - cellVelocity(
-					rho, mom, x, ym, z, gx, gy, 1,
-				)) / (2 * dx)
-
-				dwdz := (cellVelocity(
-					rho, mom, x, y, zp, gx, gy, 2,
-				) - cellVelocity(
-					rho, mom, x, y, zm, gx, gy, 2,
-				)) / (2 * dx)
-
 				strain2 += dudx*dudx + dvdy*dvdy + dwdz*dwdz
 			}
 		}

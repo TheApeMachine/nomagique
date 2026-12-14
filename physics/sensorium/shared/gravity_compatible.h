@@ -34,4 +34,19 @@ MF_FN MCGravityWork mc_gravity_remap_work(MF_PTR const MFHydroStateV2* state,MF_
         mc_compensated_add(work,correction,f*(mc_phi_average(phi0,phi1,c,p)-at_particle));}
     out.density=mass[i]*work;if(!MF_FINITE(out.density)||!ls.count)out.status=MF_PHYSICS_BAD_STATE;return out;
 }
+MF_FN float mc_phi_average_zfast(MF_PTR const float* a,MF_PTR const float* b,unsigned i){
+    return .5f*(a[i]+b[i]);
+}
+MF_FN MCGravityWork mc_gravity_flux_work_zfast(MF_PTR const MFHydroStateV2* initial,MF_PTR const MFHydroStateV2* stage,
+    MF_PTR const float* phi0,MF_PTR const float* phi1,unsigned i,MFHydroParamsV2 p){
+    MCGravityWork out={};float center=mc_phi_average_zfast(phi0,phi1,i);
+    for(unsigned a=0;a<3;++a){unsigned lo=mf_hneighbor(i,a,-1,p),hi=mf_hneighbor(i,a,+1,p);
+        auto f0=mf_face(initial,i,a,p),f1=mf_face(stage,i,a,p),g0=mf_face(initial,lo,a,p),g1=mf_face(stage,lo,a,p);
+        if(f0.status||f1.status||g0.status||g1.status){out.status=MF_PHYSICS_BAD_STATE;return out;}
+        float fp=.5f*(f0.flux.q[0]+f1.flux.q[0]),fm=.5f*(g0.flux.q[0]+g1.flux.q[0]);
+        float left=mc_phi_average_zfast(phi0,phi1,lo),right=mc_phi_average_zfast(phi0,phi1,hi);
+        out.density-=.5f*(p.dt/p.dx)*(fp*(right-center)+fm*(center-left));
+    }
+    if(!MF_FINITE(out.density))out.status=MF_PHYSICS_BAD_STATE;return out;
+}
 #endif

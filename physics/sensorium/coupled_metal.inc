@@ -166,6 +166,9 @@ MCReal maximum={high,low};
 float total=simd_sum(s.count?s.sum*MR_EXP(mc_real_value(mc_real_sub(s.maximum,maximum))):0.f);
 return {maximum,total,0,1};
 }
+inline unsigned mc_group_winner_lane(unsigned lane,bool matched){
+return simd_min(matched?lane:1024u);
+}
 
 kernel void mc_remap_rows(
  device const MFHydroStateV2* state [[buffer(0)]],
@@ -527,6 +530,380 @@ if(out.status)return;
 for(unsigned a=0;a<3;++a){position[3*gid+a]=out.x[a];guide[3*gid+a]=out.guide[a];}
 report[4*gid]=out.density;report[4*gid+1]=out.error;report[4*gid+2]=out.pathcells;report[4*gid+3]=out.speed;
 
+}
+
+kernel void mc_hydro_budget_slab(
+ device const MFHydroStateV2* initial [[buffer(0)]],
+ device const MFHydroStateV2* stage [[buffer(1)]],
+ device float* ledger [[buffer(2)]],
+ device unsigned* status [[buffer(3)]],
+ constant MFHydroParamsV2& p [[buffer(4)]],
+ constant unsigned& cell_begin [[buffer(5)]],
+ constant unsigned& cell_end [[buffer(6)]],
+ uint tid [[thread_position_in_grid]]) {
+unsigned gid=cell_begin+tid;
+if(gid>=cell_end||gid>=p.n)return;
+MFRhs a=mf_hydro_rhs(initial,MC_NULL_ACCEL,gid,p),b=mf_hydro_rhs(stage,MC_NULL_ACCEL,gid,p);
+status[gid]=a.status?a.status:b.status;if(status[gid])return;
+ledger[2*gid]=.5f*p.dt*(a.viscous_heating+b.viscous_heating);
+ledger[2*gid+1]=.5f*p.dt*(a.conductive_source+b.conductive_source);
+}
+
+kernel void mc_gravity_compatible_slab(
+ device const MFHydroStateV2* flux_initial [[buffer(0)]],
+ device const MFHydroStateV2* flux_stage [[buffer(1)]],
+ device const MFHydroStateV2* state [[buffer(2)]],
+ device const float* phi0 [[buffer(3)]],
+ device const float* phi1 [[buffer(4)]],
+ device const float* kick_work [[buffer(5)]],
+ device MFHydroStateV2* out [[buffer(6)]],
+ device unsigned* status [[buffer(7)]],
+ constant MFHydroParamsV2& p [[buffer(8)]],
+ constant unsigned& cell_begin [[buffer(9)]],
+ constant unsigned& cell_end [[buffer(10)]],
+ uint tid [[thread_position_in_grid]]) {
+unsigned gid=cell_begin+tid;
+if(gid>=cell_end||gid>=p.n)return;
+auto w=mc_gravity_flux_work_zfast(flux_initial,flux_stage,phi0,phi1,gid,p);status[gid]=w.status;if(w.status)return;
+auto u=state[gid];u.q[4]+=w.density-kick_work[gid];u=mf_sync_aux(u,p);status[gid]=mf_primitive(u,p).status;
+if(!status[gid])out[gid]=u;
+}
+
+kernel void mc_gravity_kick_slab(
+ device MFHydroStateV2* state [[buffer(0)]],
+ device const float* acceleration [[buffer(1)]],
+ device unsigned* status [[buffer(2)]],
+ constant MFHydroParamsV2& p [[buffer(3)]],
+ constant unsigned& cell_begin [[buffer(4)]],
+ constant unsigned& cell_end [[buffer(5)]],
+ uint tid [[thread_position_in_grid]]) {
+unsigned gid=cell_begin+tid;
+if(gid>=cell_end||gid>=p.n)return;
+MFStepResult r=mc_gravity_increment(state[gid],acceleration[3*gid],acceleration[3*gid+1],acceleration[3*gid+2],p.dt,p);
+status[gid]=r.status;if(!r.status)state[gid]=r.state;
+}
+
+kernel void mc_poisson_init_slab(
+ device const MFHydroStateV2* state [[buffer(0)]],
+ device MRComplex* field [[buffer(1)]],
+ device unsigned* status [[buffer(2)]],
+ constant MFHydroParamsV2& p [[buffer(3)]],
+ constant float& G [[buffer(4)]],
+ constant unsigned& halo [[buffer(5)]],
+ uint gid [[thread_position_in_grid]]) {
+if(gid>=p.n)return;
+unsigned src=gid+halo*p.ny*p.nz;
+float v=12.5663706143591729538f*G*state[src].q[0];
+status[gid]=(!MF_FINITE(v)||state[src].q[0]<0)?MF_PHYSICS_BAD_STATE:0;
+field[gid]={v,0};
+}
+
+kernel void mc_poisson_spectral_pencils(
+ device MRComplex* field [[buffer(0)]],
+ device unsigned* status [[buffer(1)]],
+ constant unsigned& nx_global [[buffer(2)]],
+ constant unsigned& ny_global [[buffer(3)]],
+ constant unsigned& nz_global [[buffer(4)]],
+ constant float& dx [[buffer(5)]],
+ constant unsigned& yz_begin [[buffer(6)]],
+ constant unsigned& yz_count [[buffer(7)]],
+ uint gid [[thread_position_in_grid]]) {
+unsigned total=nx_global*yz_count;
+if(gid>=total)return;
+unsigned kx=gid/yz_count,local_yz=gid%yz_count,global_yz=yz_begin+local_yz;
+unsigned ky=global_yz/nz_global,kz=global_yz%nz_global;
+if(kx==0&&ky==0&&kz==0){field[gid]={0,0};return;}
+float s0=MF_SIN(3.14159265358979323846f*float(kx)/float(nx_global));
+float s1=MF_SIN(3.14159265358979323846f*float(ky)/float(ny_global));
+float s2=MF_SIN(3.14159265358979323846f*float(kz)/float(nz_global));
+float lambda=-4.0f*(s0*s0+s1*s1+s2*s2)/(dx*dx);
+field[gid]=mr_scale(field[gid],1.0f/lambda);
+if(!MF_FINITE(field[gid].r)||!MF_FINITE(field[gid].i))status[gid]=MF_PHYSICS_BAD_STATE;
+}
+
+kernel void mc_poisson_export_slab(
+ device const MRComplex* field [[buffer(0)]],
+ device float* phi_padded [[buffer(1)]],
+ device unsigned* status [[buffer(2)]],
+ constant MFHydroParamsV2& p [[buffer(3)]],
+ constant unsigned& halo [[buffer(4)]],
+ uint gid [[thread_position_in_grid]]) {
+if(gid>=p.n)return;
+unsigned dst=gid+halo*p.ny*p.nz;
+phi_padded[dst]=field[gid].r;
+status[gid]=(!MF_FINITE(field[gid].r)||!MF_FINITE(field[gid].i))?MF_PHYSICS_BAD_STATE:0;
+}
+
+kernel void mc_poisson_grad_slab(
+ device const float* phi_padded [[buffer(0)]],
+ device float* acceleration [[buffer(1)]],
+ device unsigned* status [[buffer(2)]],
+ constant MFHydroParamsV2& p [[buffer(3)]],
+ constant unsigned& cell_begin [[buffer(4)]],
+ constant unsigned& cell_end [[buffer(5)]],
+ uint tid [[thread_position_in_grid]]) {
+unsigned gid=cell_begin+tid;
+if(gid>=cell_end||gid>=p.n)return;
+if(!MF_FINITE(phi_padded[gid])){status[gid]=MF_PHYSICS_BAD_STATE;return;}
+status[gid]=0;
+for(unsigned a=0;a<3;++a){
+ float g=-(phi_padded[mf_hneighbor(gid,a,+1,p)]-phi_padded[mf_hneighbor(gid,a,-1,p)])/(2*p.dx);
+ acceleration[3*gid+a]=g;if(!MF_FINITE(g))status[gid]=MF_PHYSICS_BAD_STATE;
+}
+}
+
+kernel void mc_project_modes_slab(
+ device const float* mode_real [[buffer(0)]],
+ device const float* mode_imag [[buffer(1)]],
+ device const float* anchor_pos [[buffer(2)]],
+ device const float* anchor_weight [[buffer(3)]],
+ device float* psi_re [[buffer(4)]],
+ device float* psi_im [[buffer(5)]],
+ constant unsigned& num_modes [[buffer(6)]],
+ constant unsigned& anchors_per_mode [[buffer(7)]],
+ constant unsigned& x_offset [[buffer(8)]],
+ constant unsigned& nx_local [[buffer(9)]],
+ constant unsigned& nx_global [[buffer(10)]],
+ constant unsigned& ny [[buffer(11)]],
+ constant unsigned& nz [[buffer(12)]],
+ constant unsigned& halo [[buffer(13)]],
+ constant float& dx [[buffer(14)]],
+ constant float& sigma [[buffer(15)]],
+ uint gid [[thread_position_in_grid]]) {
+unsigned cells=nx_local*ny*nz;
+if(gid>=cells)return;
+unsigned lx=gid/(ny*nz),cy=(gid/nz)%ny,cz=gid%nz;
+unsigned coords[3]={x_offset+lx,cy,cz},dims[3]={nx_global,ny,nz};
+float real=0,imaginary=0;
+for(unsigned mode=0;mode<num_modes;++mode){
+ float weighted=0,weight_sum=0;
+ for(unsigned slot=0;slot<anchors_per_mode;++slot){
+  unsigned offset=mode*anchors_per_mode+slot;
+  float weight=anchor_weight[offset];
+  if(weight==0)continue;
+  float overlap=1;
+  for(unsigned axis=0;axis<3;++axis){
+   float dist=float(coords[axis])*dx-anchor_pos[3*offset+axis];
+   overlap*=mc_periodic_gaussian(dist,float(dims[axis])*dx,sigma);
+  }
+  weighted+=weight*overlap;weight_sum+=weight;
+ }
+ if(weight_sum==0)continue;
+ float overlap=weighted/weight_sum;
+ real+=mode_real[mode]*overlap;imaginary+=mode_imag[mode]*overlap;
+}
+unsigned dst=(halo+lx)*ny*nz+cy*nz+cz;
+psi_re[dst]=real;psi_im[dst]=imaginary;
+}
+
+kernel void mc_remap_slab_rows(
+ device const MFHydroStateV2* state [[buffer(0)]],
+ device const float* pos [[buffer(1)]],
+ device const float* columns [[buffer(2)]],
+ device float* rows [[buffer(3)]],
+ device unsigned* status [[buffer(4)]],
+ device const unsigned* active [[buffer(5)]],
+ constant unsigned& active_count [[buffer(6)]],
+ constant unsigned& particles [[buffer(7)]],
+ constant MFHydroParamsV2& p [[buffer(8)]],
+ constant unsigned& x_offset [[buffer(9)]],
+ constant unsigned& halo [[buffer(10)]],
+ constant unsigned& nx_global [[buffer(11)]],
+ constant float& width [[buffer(12)]],
+ constant float& mass_scale [[buffer(13)]],
+ uint thread_id [[thread_position_in_grid]],
+ uint lane [[thread_index_in_simdgroup]],
+ uint lanes [[threads_per_simdgroup]]) {
+unsigned entry=thread_id/lanes;
+if(entry>=active_count)return;
+unsigned gid=active[entry];
+if(lane==0)status[gid]=0;
+if(state[gid].q[0]==0){if(lane==0){rows[2*gid]=0;rows[2*gid+1]=0;}return;}
+MCLogSum s={};for(unsigned i=lane;i<particles;i+=lanes)mc_log_add(s,mc_real_add(mc_real_load(columns,i),{-mc_transport_cost_slab(gid,x_offset,halo,nx_global,pos,i,p,width),0}));
+s=mc_group_logsum(s);
+if(lane!=0)return;
+float target=mc_row_mass(state[gid],p,mass_scale);
+MCReal scale=mc_real_sub({MC_LOG(target),0},mc_log_total(s));
+rows[2*gid]=scale.hi;rows[2*gid+1]=scale.lo;
+if(!(target>0)||!MF_FINITE(scale.hi))status[gid]=MF_PHYSICS_BAD_STATE;
+}
+
+kernel void mc_remap_slab_col_partial(
+ device const MFHydroStateV2* state [[buffer(0)]],
+ device const float* pos [[buffer(1)]],
+ device const float* rows [[buffer(2)]],
+ device float* partial [[buffer(3)]],
+ device float* peak_vel [[buffer(4)]],
+ device unsigned* status [[buffer(5)]],
+ constant unsigned& particles [[buffer(6)]],
+ constant MFHydroParamsV2& p [[buffer(7)]],
+ constant unsigned& x_offset [[buffer(8)]],
+ constant unsigned& halo [[buffer(9)]],
+ constant unsigned& nx_global [[buffer(10)]],
+ constant float& width [[buffer(11)]],
+ constant float& mass_scale [[buffer(12)]],
+ device const unsigned* active [[buffer(13)]],
+ constant unsigned& active_count [[buffer(14)]],
+ uint thread_id [[thread_position_in_grid]],
+ uint lane [[thread_index_in_simdgroup]],
+ uint lanes [[threads_per_simdgroup]]) {
+uint gid=thread_id/lanes;
+if(gid>=particles)return;
+if(active_count==0){
+ if(lane==0){
+  partial[4*gid]=0;partial[4*gid+1]=0;partial[4*gid+2]=0;partial[4*gid+3]=0;
+  for(unsigned a=0;a<3;++a)peak_vel[3*gid+a]=0;
+  status[gid]=0;
+ }
+ return;
+}
+MCLogSum s={};bool has_best=false;MCReal best_z={-3.402823466e38f,0};unsigned best_c=0;
+for(unsigned entry=lane;entry<active_count;entry+=lanes){
+ unsigned c=active[entry];
+ MCReal z=mc_remap_logweight_slab(c,x_offset,halo,nx_global,pos,gid,p,width,rows);
+ mc_log_add(s,z);
+ if(!has_best||mc_real_greater(z,best_z)){has_best=true;best_z=z;best_c=c;}
+}
+MCLogSum red=mc_group_logsum(s);
+unsigned winner=mc_group_winner_lane(lane,has_best&&best_z.hi==red.maximum.hi&&best_z.lo==red.maximum.lo);
+if(lane==winner){
+ float r=state[best_c].q[0]*mass_scale;
+ for(unsigned a=0;a<3;++a)peak_vel[3*gid+a]=state[best_c].q[a+1]/r;
+}
+if(lane==0){
+ partial[4*gid]=red.maximum.hi;partial[4*gid+1]=red.maximum.lo;partial[4*gid+2]=red.sum;partial[4*gid+3]=float(active_count);
+ status[gid]=(!(red.sum>0)||!MF_FINITE(red.maximum.hi)||!MF_FINITE(red.sum))?MF_PHYSICS_BAD_STATE:0;
+}
+}
+
+kernel void mc_remap_slab_residual(
+ device const MFHydroStateV2* state [[buffer(0)]],
+ device const float* pos [[buffer(1)]],
+ device const float* rows [[buffer(2)]],
+ device const float* columns [[buffer(3)]],
+ device float* residual [[buffer(4)]],
+ device unsigned* status [[buffer(5)]],
+ device const unsigned* active [[buffer(6)]],
+ constant unsigned& active_count [[buffer(7)]],
+ constant unsigned& particles [[buffer(8)]],
+ constant MFHydroParamsV2& p [[buffer(9)]],
+ constant unsigned& x_offset [[buffer(10)]],
+ constant unsigned& halo [[buffer(11)]],
+ constant unsigned& nx_global [[buffer(12)]],
+ constant float& width [[buffer(13)]],
+ constant float& mass_scale [[buffer(14)]],
+ uint thread_id [[thread_position_in_grid]],
+ uint lane [[thread_index_in_simdgroup]],
+ uint lanes [[threads_per_simdgroup]]) {
+unsigned entry=thread_id/lanes;
+if(entry>=active_count)return;
+unsigned gid=active[entry];
+if(lane==0){status[gid]=0;residual[gid]=0;}
+if(state[gid].q[0]==0)return;
+MCLogSum s={};for(unsigned i=lane;i<particles;i+=lanes)mc_log_add(s,mc_real_add(mc_real_load(columns,i),mc_remap_logweight_slab(gid,x_offset,halo,nx_global,pos,i,p,width,rows)));
+s=mc_group_logsum(s);
+if(lane!=0)return;
+float ratio=MR_EXP(mc_real_value(mc_real_sub(mc_log_total(s),{MC_LOG(mc_row_mass(state[gid],p,mass_scale)),0})));
+residual[gid]=mf_abs(ratio-1);if(!MF_FINITE(ratio))status[gid]=MF_PHYSICS_BAD_STATE;
+}
+
+kernel void mc_remap_slab_moments1(
+ device const MFHydroStateV2* state [[buffer(0)]],
+ device const float* pos [[buffer(1)]],
+ device const float* rows [[buffer(2)]],
+ device const float* ls_global [[buffer(3)]],
+ device const float* ref_vel [[buffer(4)]],
+ device float* out_moments [[buffer(5)]],
+ device unsigned* status [[buffer(6)]],
+ constant unsigned& particles [[buffer(7)]],
+ constant MFHydroParamsV2& p [[buffer(8)]],
+ constant unsigned& x_offset [[buffer(9)]],
+ constant unsigned& halo [[buffer(10)]],
+ constant unsigned& nx_global [[buffer(11)]],
+ constant float& width [[buffer(12)]],
+ constant float& mass_scale [[buffer(13)]],
+ device const unsigned* active [[buffer(14)]],
+ constant unsigned& active_count [[buffer(15)]],
+ uint gid [[thread_position_in_grid]]) {
+if(gid>=particles)return;
+status[gid]=0;
+if(active_count==0){for(unsigned k=0;k<5;++k)out_moments[5*gid+k]=0;return;}
+MCReal max_z={ls_global[4*gid],ls_global[4*gid+1]};float ls_sum=ls_global[4*gid+2];
+if(!(ls_sum>0)||!MF_FINITE(max_z.hi)){status[gid]=MF_PHYSICS_BAD_STATE;return;}
+float ref[3];for(unsigned a=0;a<3;++a)ref[a]=ref_vel[3*gid+a];
+MCTransportMoments m={};
+for(unsigned entry=0;entry<active_count;++entry){
+ unsigned c=active[entry];
+ float fraction=MR_EXP(mc_real_value(mc_real_sub(mc_remap_logweight_slab(c,x_offset,halo,nx_global,pos,gid,p,width,rows),max_z)))/ls_sum;
+ if(fraction==0)continue;
+ MFPrimitive v=mf_primitive(state[c],p);if(v.status){status[gid]=v.status;return;}
+ float r=state[c].q[0]*mass_scale;
+ for(unsigned a=0;a<3;++a)mc_compensated_add(m.delta[a],m.correction[a],fraction*(state[c].q[a+1]/r-ref[a]));
+ mc_compensated_add(m.thermal,m.correction[3],fraction*(v.thermal/r));
+ mc_compensated_add(m.total,m.correction[4],fraction*(state[c].q[4]/r));
+}
+for(unsigned a=0;a<3;++a){if(!MF_FINITE(m.delta[a])){status[gid]=MF_PHYSICS_BAD_STATE;return;}out_moments[5*gid+a]=m.delta[a];}
+if(!MF_FINITE(m.thermal)||!MF_FINITE(m.total)){status[gid]=MF_PHYSICS_BAD_STATE;return;}
+out_moments[5*gid+3]=m.thermal;out_moments[5*gid+4]=m.total;
+}
+
+kernel void mc_remap_slab_moments2(
+ device const MFHydroStateV2* state [[buffer(0)]],
+ device const float* pos [[buffer(1)]],
+ device const float* rows [[buffer(2)]],
+ device const float* ls_global [[buffer(3)]],
+ device const float* ref_vel [[buffer(4)]],
+ device const float* delta_vel [[buffer(5)]],
+ device const float* phi0 [[buffer(6)]],
+ device const float* phi1 [[buffer(7)]],
+ device const float* at_particle [[buffer(8)]],
+ device float* out_var_work [[buffer(9)]],
+ device unsigned* status [[buffer(10)]],
+ constant unsigned& particles [[buffer(11)]],
+ constant MFHydroParamsV2& p [[buffer(12)]],
+ constant unsigned& x_offset [[buffer(13)]],
+ constant unsigned& halo [[buffer(14)]],
+ constant unsigned& nx_global [[buffer(15)]],
+ constant float& width [[buffer(16)]],
+ constant float& mass_scale [[buffer(17)]],
+ constant unsigned& gravity_enabled [[buffer(18)]],
+ device const unsigned* active [[buffer(19)]],
+ constant unsigned& active_count [[buffer(20)]],
+ uint gid [[thread_position_in_grid]]) {
+if(gid>=particles)return;
+status[gid]=0;
+if(active_count==0){out_var_work[2*gid]=0;out_var_work[2*gid+1]=0;return;}
+MCReal max_z={ls_global[4*gid],ls_global[4*gid+1]};float ls_sum=ls_global[4*gid+2];
+if(!(ls_sum>0)||!MF_FINITE(max_z.hi)){status[gid]=MF_PHYSICS_BAD_STATE;return;}
+float ref[3],dvel[3];for(unsigned a=0;a<3;++a){ref[a]=ref_vel[3*gid+a];dvel[a]=delta_vel[3*gid+a];}
+float variance=0,corr=0,gwork=0,gcorr=0;
+float p_phi=gravity_enabled?at_particle[gid]:0.f;
+for(unsigned entry=0;entry<active_count;++entry){
+ unsigned c=active[entry];
+ float fraction=MR_EXP(mc_real_value(mc_real_sub(mc_remap_logweight_slab(c,x_offset,halo,nx_global,pos,gid,p,width,rows),max_z)))/ls_sum;
+ if(fraction==0)continue;
+ float r=state[c].q[0]*mass_scale;
+ float v2=0;for(unsigned a=0;a<3;++a){float dv=(state[c].q[a+1]/r-ref[a])-dvel[a];v2+=dv*dv;}
+ mc_compensated_add(variance,corr,.5f*fraction*v2);
+ if(gravity_enabled)mc_compensated_add(gwork,gcorr,fraction*(mc_phi_average_zfast(phi0,phi1,c)-p_phi));
+}
+if(!MF_FINITE(variance)||(gravity_enabled&&!MF_FINITE(gwork))){status[gid]=MF_PHYSICS_BAD_STATE;return;}
+out_var_work[2*gid]=variance;out_var_work[2*gid+1]=gwork;
+}
+
+kernel void mc_gravity_remap_phi_sample(
+ device const float* pos [[buffer(0)]],
+ device const float* phi0 [[buffer(1)]],
+ device const float* phi1 [[buffer(2)]],
+ device float* at_particle [[buffer(3)]],
+ device unsigned* status [[buffer(4)]],
+ constant unsigned& particles [[buffer(5)]],
+ constant MFHydroParamsV2& p [[buffer(6)]],
+ uint gid [[thread_position_in_grid]]) {
+if(gid>=particles)return;
+auto shape=mc_cic(pos[3*gid],pos[3*gid+1],pos[3*gid+2],p);status[gid]=shape.status;if(shape.status)return;
+float val=0;for(unsigned k=0;k<8;++k)val+=shape.weight[k]*mc_phi_average_zfast(phi0,phi1,shape.index[k]);
+at_particle[gid]=val;if(!MF_FINITE(val))status[gid]=MF_PHYSICS_BAD_STATE;
 }
 
 #undef MC_NULL_ACCEL

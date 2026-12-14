@@ -5,11 +5,45 @@ static bool mf_v2_ready(ManifoldContext* ctx,std::initializer_list<ManifoldBuffe
     return ready(ctx,bs);
 }
 static bool mf_v2_sync(ManifoldContext* ctx) { return ctx && ctx->synchronize(); }
+static const void* mf_v2_status_words(ManifoldBuffer* s) {
+    return s->data;
+}
+
 static bool mf_v2_status_ok(ManifoldContext* ctx,ManifoldBuffer* s,unsigned n) {
     if(!mf_v2_sync(ctx)) return false;
     const auto* words=static_cast<const unsigned*>(s->data);
     for(unsigned i=0;i<n;++i) if(words[i]) return false;
     return true;
+}
+
+static bool mf_launch_mf_hydro_stage_slab_v2(ManifoldContext* ctx, ManifoldBuffer* b_initial, ManifoldBuffer* b_stage, ManifoldBuffer* b_acceleration, ManifoldBuffer* b_out, ManifoldBuffer* b_status, MFHydroParamsV2 p, unsigned second, unsigned cell_begin, unsigned cell_end) {
+    if(cell_end<=cell_begin) return true;
+    kernels::mf_hydro_stage_slab_v2<<<blocks(cell_end-cell_begin),kBlockSize,0,ctx->stream>>>(
+        ptr<const MFHydroStateV2>(b_initial),
+        ptr<const MFHydroStateV2>(b_stage),
+        ptr<const float>(b_acceleration),
+        ptr<MFHydroStateV2>(b_out),
+        ptr<unsigned>(b_status),
+        p,
+        second,
+        cell_begin,
+        cell_end);
+    ctx->launch_status(cudaGetLastError(),"mf_hydro_stage_slab_v2");
+    return !ctx->error[0];
+}
+
+static bool mf_launch_mf_hydro_diagnostics_slab_v2(ManifoldContext* ctx, ManifoldBuffer* b_in, ManifoldBuffer* b_acceleration, ManifoldBuffer* b_out, ManifoldBuffer* b_status, MFHydroParamsV2 p, unsigned cell_begin, unsigned cell_end) {
+    if(cell_end<=cell_begin) return true;
+    kernels::mf_hydro_diagnostics_slab_v2<<<blocks(cell_end-cell_begin),kBlockSize,0,ctx->stream>>>(
+        ptr<const MFHydroStateV2>(b_in),
+        ptr<const float>(b_acceleration),
+        ptr<MFHydroDiagnosticV2>(b_out),
+        ptr<unsigned>(b_status),
+        p,
+        cell_begin,
+        cell_end);
+    ctx->launch_status(cudaGetLastError(),"mf_hydro_diagnostics_slab_v2");
+    return !ctx->error[0];
 }
 
 static bool mf_launch_mf_hydro_pack_v2(ManifoldContext* ctx, ManifoldBuffer* b_rho, ManifoldBuffer* b_mom, ManifoldBuffer* b_thermal, ManifoldBuffer* b_out, ManifoldBuffer* b_status, MFHydroParamsV2 p) {

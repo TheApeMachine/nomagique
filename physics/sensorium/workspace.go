@@ -150,6 +150,9 @@ type workspace struct {
 	rates                                                                                          stepRates
 	physics                                                                                        PhysicsControls
 	health                                                                                         PhysicsHealth
+	checkpoints                                                                                    checkpointStack
+	stability                                                                                      stabilityCache
+	coherence                                                                                      coherenceBatch
 	physicalTime                                                                                   float64
 	lastParticleEnergy                                                                             float64
 	hasLastParticleEnergy                                                                          bool
@@ -212,6 +215,9 @@ func newWorkspace(gx, gy, gz int) (*workspace, error) {
 		domain:  grid,
 		rngSeed: 1,
 		physics: defaultPhysicsControls(),
+		checkpoints: checkpointStack{
+			generation: 1,
+		},
 		rates: stepRates{
 			deltaT:        grid.DeltaT,
 			energyDecay:   0.8,
@@ -235,6 +241,7 @@ func (fluid *workspace) Close() {
 			buffer.Close()
 		}
 	}
+	fluid.coherence.close()
 
 	if fluid.engine != nil {
 		fluid.engine.Close()
@@ -320,6 +327,7 @@ func (fluid *workspace) allocateGrid() {
 	}
 
 	fillInt32(fluid.anchorIdx.Int32Slice(), -1)
+	fluid.coherence.allocateModes(fluid, int(modes))
 }
 
 func (fluid *workspace) seedLattice() {
@@ -349,6 +357,8 @@ func (fluid *workspace) seedLattice() {
 }
 
 func (fluid *workspace) loadState(state *State) {
+	fluid.stability.invalidate()
+	fluid.checkpoints.invalidate()
 	if state == nil || state.N == 0 {
 		fluid.allocateParticles(0)
 		fluid.particles = 0
@@ -462,6 +472,8 @@ func (fluid *workspace) packFields(momRho, energy, waveReal, waveImag []float32)
 }
 
 func (fluid *workspace) allocateParticles(count int) {
+	fluid.stability.invalidate()
+	fluid.checkpoints.invalidate()
 	if count <= fluid.particleCapacity && fluid.pos != nil {
 		fluid.particles = count
 		return
@@ -514,10 +526,12 @@ func (fluid *workspace) allocateParticles(count int) {
 	fluid.phasePrior = fluid.gpu(particleCount * 4)
 	fluid.phaseLedger = fluid.gpu(particleCount * 6 * 4)
 	fluid.particleStatus = fluid.gpu(particleCount * 4)
+	fluid.coherence.allocateParticles(fluid, capacity)
 }
 
 func (fluid *workspace) closeParticles() {
 	fluid.particleCapacity = 0
+	fluid.coherence.closeParticles()
 
 	for _, buffer := range []*Buffer{
 		fluid.coherencePosition, fluid.reciprocalForce, fluid.reciprocalAmplitude, fluid.reciprocalStatus,

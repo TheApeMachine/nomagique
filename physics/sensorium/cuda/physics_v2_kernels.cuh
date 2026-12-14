@@ -40,6 +40,28 @@ __global__ void mf_hydro_diagnostics_v2(
     MFHydroParamsV2 p
 );
 
+__global__ void mf_hydro_stage_slab_v2(
+    const MFHydroStateV2* initial,
+    const MFHydroStateV2* stage,
+    const float* acceleration,
+    MFHydroStateV2* out,
+    unsigned* status,
+    MFHydroParamsV2 p,
+    unsigned second,
+    unsigned cell_begin,
+    unsigned cell_end
+);
+
+__global__ void mf_hydro_diagnostics_slab_v2(
+    const MFHydroStateV2* in,
+    const float* acceleration,
+    MFHydroDiagnosticV2* out,
+    unsigned* status,
+    MFHydroParamsV2 p,
+    unsigned cell_begin,
+    unsigned cell_end
+);
+
 __global__ void mf_wave_local_v2(
     const MFWaveValueV2* in,
     MFWaveValueV2* out,

@@ -17,6 +17,12 @@ static bool mf_v2_workspace(ManifoldContext* ctx,ManifoldBuffer* in,ManifoldBuff
     return mf_v2_enough(in,bytes) && mf_v2_enough(out,bytes) && mf_v2_enough(w1,bytes) &&
            mf_v2_enough(w2,bytes) && mf_v2_enough(status,uint64_t(n)*sizeof(unsigned));
 }
+static bool mf_v2_status_ok_range(ManifoldContext* ctx,ManifoldBuffer* s,unsigned begin,unsigned end) {
+    if(!mf_v2_sync(ctx)) return false;
+    const auto* words=static_cast<const unsigned*>(mf_v2_status_words(s));
+    for(unsigned i=begin;i<end;++i) if(words[i]) return false;
+    return true;
+}
 extern "C" {
 unsigned manifold_physics_abi_version(void) { return MF_PHYSICS_ABI_VERSION; }
 bool manifold_hydro_pack_v2(ManifoldContext* ctx,ManifoldBuffer* rho,ManifoldBuffer* mom,
@@ -51,6 +57,24 @@ bool manifold_hydro_step_v2(ManifoldContext* ctx,ManifoldBuffer* in,ManifoldBuff
     if(!mf_launch_mf_hydro_stage_v2(ctx,in,w1,g,w2,status,p,1u) || !mf_v2_status_ok(ctx,status,p.n)) return false;
     return mf_launch_mf_hydro_copy_v2(ctx,w2,out,p.n) && mf_v2_sync(ctx);
 }
+bool manifold_hydro_stage_slab_v2(ManifoldContext* ctx,ManifoldBuffer* initial,ManifoldBuffer* stage,
+                ManifoldBuffer* out,ManifoldBuffer* status,ManifoldBuffer* acceleration,
+                const MFHydroParamsV2* pp,unsigned second,unsigned x_begin,unsigned x_end) {
+    if(!pp || !mf_hydro_params_valid(*pp) || second>1 || x_begin>=x_end || x_end>pp->nx) return false;
+    auto p=*pp;
+    uint64_t stride=uint64_t(p.ny)*uint64_t(p.nz);
+    unsigned cbegin=unsigned(uint64_t(x_begin)*stride),cend=unsigned(uint64_t(x_end)*stride);
+    if(p.n>0x1fffffffu || !mf_v2_ready(ctx,{initial,stage,out,status})) return false;
+    if(out==initial || out==status || (second && out==stage)) return false;
+    uint64_t bytes=uint64_t(p.n)*sizeof(MFHydroStateV2);
+    if(!mf_v2_enough(initial,bytes) || !mf_v2_enough(stage,bytes) || !mf_v2_enough(out,bytes) ||
+       !mf_v2_enough(status,uint64_t(p.n)*4)) return false;
+    if(p.gravity && (!mf_v2_ready(ctx,{acceleration}) || !mf_v2_enough(acceleration,uint64_t(p.n)*12) ||
+       acceleration==initial || acceleration==stage || acceleration==out || acceleration==status)) return false;
+    ManifoldBuffer* g=p.gravity ? acceleration : initial;
+    return mf_launch_mf_hydro_stage_slab_v2(ctx,initial,stage,g,out,status,p,second,cbegin,cend) &&
+           mf_v2_status_ok_range(ctx,status,cbegin,cend);
+}
 bool manifold_hydro_diagnostics_v2(ManifoldContext* ctx,ManifoldBuffer* in,ManifoldBuffer* acceleration,
                 ManifoldBuffer* diag,ManifoldBuffer* status,const MFHydroParamsV2* pp) {
     if(!pp || !mf_hydro_params_valid(*pp) || !mf_v2_ready(ctx,{in,diag,status})) return false;
@@ -61,6 +85,20 @@ bool manifold_hydro_diagnostics_v2(ManifoldContext* ctx,ManifoldBuffer* in,Manif
     if(p.gravity && (!mf_v2_ready(ctx,{acceleration}) || !mf_v2_enough(acceleration,uint64_t(p.n)*12) ||
        !mf_v2_distinct({acceleration,in,diag,status}))) return false;
     return mf_launch_mf_hydro_diagnostics_v2(ctx,in,p.gravity ? acceleration : in,diag,status,p) && mf_v2_status_ok(ctx,status,p.n);
+}
+bool manifold_hydro_diagnostics_slab_v2(ManifoldContext* ctx,ManifoldBuffer* in,ManifoldBuffer* acceleration,
+                ManifoldBuffer* diag,ManifoldBuffer* status,const MFHydroParamsV2* pp,unsigned x_begin,unsigned x_end) {
+    if(!pp || !mf_hydro_params_valid(*pp) || x_begin>=x_end || x_end>pp->nx || !mf_v2_ready(ctx,{in,diag,status})) return false;
+    auto p=*pp;
+    uint64_t stride=uint64_t(p.ny)*uint64_t(p.nz);
+    unsigned cbegin=unsigned(uint64_t(x_begin)*stride),cend=unsigned(uint64_t(x_end)*stride);
+    if(p.n>0x1fffffffu || !mf_v2_enough(in,uint64_t(p.n)*sizeof(MFHydroStateV2)) ||
+       !mf_v2_enough(diag,uint64_t(p.n)*sizeof(MFHydroDiagnosticV2)) || !mf_v2_enough(status,uint64_t(p.n)*4) ||
+       !mf_v2_distinct({in,diag,status})) return false;
+    if(p.gravity && (!mf_v2_ready(ctx,{acceleration}) || !mf_v2_enough(acceleration,uint64_t(p.n)*12) ||
+       !mf_v2_distinct({acceleration,in,diag,status}))) return false;
+    return mf_launch_mf_hydro_diagnostics_slab_v2(ctx,in,p.gravity ? acceleration : in,diag,status,p,cbegin,cend) &&
+           mf_v2_status_ok_range(ctx,status,cbegin,cend);
 }
 bool manifold_wave_step_v2(ManifoldContext* ctx,ManifoldBuffer* in,ManifoldBuffer* out,
                 ManifoldBuffer* w1,ManifoldBuffer* w2,ManifoldBuffer* potential,

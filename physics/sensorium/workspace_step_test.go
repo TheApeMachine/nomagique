@@ -56,6 +56,37 @@ func TestStep(t *testing.T) {
 			fluid.storeState(state)
 		}
 	})
+
+	Convey("Multi-step boot evolution conserves material energy and tracks pilot/wave ledgers", t, func() {
+		state := capturedBootState(t)
+		fluid, err := newWorkspace(64, 64, 64)
+		So(err, ShouldBeNil)
+		Reset(fluid.Close)
+		fluid.loadState(state)
+
+		for range 10 {
+			reading, err := fluid.step()
+			So(err, ShouldBeNil)
+			So(reading.IsFinite(), ShouldBeTrue)
+			So(reading.Health.Integrator.Rejections, ShouldEqual, 0)
+			So(math.Abs(reading.Health.Sources.ParticleBalanceResidual), ShouldBeLessThan, 1e-12)
+			So(math.Abs(reading.Health.Sources.GasEnergyResidual), ShouldBeLessThan, 1e-5)
+			So(math.Abs(reading.Health.Sources.PICDepositEnergyResidual), ShouldBeLessThan, 1e-5)
+			So(math.Abs(reading.Health.Sources.PICRemapEnergy), ShouldBeLessThan, 1e-5)
+		}
+
+		Convey("Calling stabilityLimit before step hits the cache without corrupting energy balance", func() {
+			bound, err := fluid.stabilityLimit()
+			So(err, ShouldBeNil)
+			So(bound, ShouldBeGreaterThan, 0)
+			So(fluid.stability.valid, ShouldBeTrue)
+
+			reading, err := fluid.step()
+			So(err, ShouldBeNil)
+			So(math.Abs(reading.Health.Sources.ParticleBalanceResidual), ShouldBeLessThan, 1e-12)
+			So(math.Abs(reading.Health.Sources.PICDepositEnergyResidual), ShouldBeLessThan, 1e-5)
+		})
+	})
 }
 
 // capturedBootState is the actual projector output captured before a failed

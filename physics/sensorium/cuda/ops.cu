@@ -155,6 +155,30 @@ ManifoldContext* manifold_create_cuda_context(int device, char* error, uint64_t 
     return ctx;
 }
 
+int32_t manifold_device_count(void) {
+    int count = 0;
+    if (cudaGetDeviceCount(&count) != cudaSuccess || count < 0) return 0;
+    return int32_t(count);
+}
+
+bool manifold_device_info(int32_t device, ManifoldDeviceInfo* out) {
+    if (!out || device < 0) return false;
+    int count = 0;
+    if (cudaGetDeviceCount(&count) != cudaSuccess || device >= count) return false;
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, int(device)) != cudaSuccess) return false;
+    std::memset(out, 0, sizeof(*out));
+    out->id = device;
+    std::strncpy(out->name, prop.name, sizeof(out->name) - 1);
+    out->memory_bytes = uint64_t(prop.totalGlobalMem);
+    out->compute_units = uint32_t(prop.multiProcessorCount);
+    return true;
+}
+
+ManifoldContext* manifold_create_context_device(int32_t device, const char* /* unused_metallib_path */) {
+    return manifold_create_cuda_context(int(device), nullptr, 0);
+}
+
 ManifoldContext* manifold_create_context(const char* /* unused_metallib_path */) {
     // Existing C entry point selects device 0. CUDA code is compiled, not loaded
     // from a Metal library. Use the explicit device constructor for another GPU.
@@ -1006,7 +1030,7 @@ void manifold_coherence_accumulate_forces(
     ctx->launch_status(cudaGetLastError(), "coherence_accumulate_forces");
 }
 
-void manifold_coherence_gpe_step_geometry(
+void manifold_coherence_gpe_step_geometry_ledger(
     ManifoldContext* ctx,
     ManifoldBuffer* osc_phase,
     ManifoldBuffer* osc_omega,
@@ -1025,7 +1049,8 @@ void manifold_coherence_gpe_step_geometry(
     SpectralModeParams prm,
     GPEParams gp,
     ManifoldBuffer* extra_potential,
-    ManifoldBuffer* metric_volume
+    ManifoldBuffer* metric_volume,
+    ManifoldBuffer* wave_ledger
 ) {
     // Preserve the public API but eliminate the four separate device passes.
     (void)osc_phase;(void)osc_omega;(void)osc_amp;(void)carrier_omega;
@@ -1041,6 +1066,11 @@ void manifold_coherence_gpe_step_geometry(
         accums->size_bytes<uint64_t(prm.max_carriers)*sizeof(CarrierAccumulators) || num_carriers_snapshot->size_bytes<4) {
         ctx->fail("invalid FFT capacity or undersized state/work buffers");return;
     }
+    if (wave_ledger) {
+        if (!ready(ctx,{wave_ledger}) || wave_ledger->size_bytes<state_bytes*6) {ctx->fail("undersized wave ledger");return;}
+        ManifoldBuffer* aliased[]={carrier_real,carrier_imag,kinetic_real,kinetic_imag,accums,num_carriers_snapshot,extra_potential,metric_volume};
+        for(auto b:aliased)if(b && b->data==wave_ledger->data) {ctx->fail("wave ledger aliases state/work");return;}
+    }
     uint32_t geometry_flags=(extra_potential?1u:0u)|(metric_volume?2u:0u);
     ManifoldBuffer* optional[]={extra_potential,metric_volume};
     for(unsigned k=0;k<2;++k)if(optional[k]) {
@@ -1048,7 +1078,7 @@ void manifold_coherence_gpe_step_geometry(
         ManifoldBuffer* writable[]={carrier_real,carrier_imag,kinetic_real,kinetic_imag,accums,num_carriers_snapshot};
         for(auto b:writable)if(b->data==optional[k]->data) {ctx->fail("spectral geometry aliases state/work");return;}
     }
-    if(geometry_flags) {
+    if(geometry_flags && (!wave_ledger || !ctx->pending)) {
         if(!manifold_synchronize_checked(ctx))return;
         for(unsigned k=0;k<2;++k)if(optional[k]) {
             const float* v=static_cast<const float*>(manifold_get_buffer_pointer(optional[k]));
@@ -1060,8 +1090,13 @@ void manifold_coherence_gpe_step_geometry(
     for(unsigned i=0;i<6;i++) for(unsigned j=i+1;j<6;j++) if(all[i]->data==all[j]->data) {
         ctx->fail("FFT state, accumulator and snapshot buffers must not alias");return;
     }
-    float* ledger=ctx->ensure_wave_ledger(state_bytes*6);if(!ledger)return;
-    ctx->wave_ledger_modes=prm.max_carriers;
+    float* ledger=nullptr;
+    if (wave_ledger) {
+        ledger=ptr<float>(wave_ledger);
+    } else {
+        ledger=ctx->ensure_wave_ledger(state_bytes*6);if(!ledger)return;
+        ctx->wave_ledger_modes=prm.max_carriers;
+    }
     int shared_limit=0;
     if (!ctx->record(cudaDeviceGetAttribute(&shared_limit,cudaDevAttrMaxSharedMemoryPerBlock,ctx->device),"query shared memory")) return;
     cudaFuncAttributes attr{};
@@ -1083,6 +1118,33 @@ void manifold_coherence_gpe_step_geometry(
             ptr<const uint>(num_carriers_snapshot),prm,gp,ptr<float>(kinetic_real),ptr<float>(kinetic_imag),count,work,ledger,ptr<const float>(extra_potential),ptr<const float>(metric_volume),geometry_flags);
     }
     ctx->launch_status(cudaGetLastError(),"coherence_gpe_fft_fused");
+}
+
+void manifold_coherence_gpe_step_geometry(
+    ManifoldContext* ctx,
+    ManifoldBuffer* osc_phase,
+    ManifoldBuffer* osc_omega,
+    ManifoldBuffer* osc_amp,
+    ManifoldBuffer* carrier_real,
+    ManifoldBuffer* carrier_imag,
+    ManifoldBuffer* carrier_omega,
+    ManifoldBuffer* carrier_gate_width,
+    ManifoldBuffer* kinetic_real,
+    ManifoldBuffer* kinetic_imag,
+    ManifoldBuffer* carrier_anchor_idx,
+    ManifoldBuffer* carrier_anchor_weight,
+    ManifoldBuffer* accums,
+    ManifoldBuffer* num_carriers_snapshot,
+    ManifoldBuffer* particle_pos,
+    SpectralModeParams prm,
+    GPEParams gp,
+    ManifoldBuffer* extra_potential,
+    ManifoldBuffer* metric_volume
+) {
+    manifold_coherence_gpe_step_geometry_ledger(
+        ctx,osc_phase,osc_omega,osc_amp,carrier_real,carrier_imag,carrier_omega,carrier_gate_width,
+        kinetic_real,kinetic_imag,carrier_anchor_idx,carrier_anchor_weight,accums,num_carriers_snapshot,
+        particle_pos,prm,gp,extra_potential,metric_volume,nullptr);
 }
 
 void manifold_coherence_gpe_step(

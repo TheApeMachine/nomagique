@@ -67,5 +67,7 @@ func (m *Manifold) SetSpectralGeometry(potential, metricVolume []float32) error 
 			}
 		}
 	}
+	f.stability.invalidate()
+	f.checkpoints.invalidate()
 	return nil
 }

@@ -107,4 +107,73 @@ static bool mc_launch_mc_pilot_checked_time_step(ManifoldContext* ctx, ManifoldB
     kernels::mc_pilot_checked_time_step<<<(particles+255)/256,256,0,ctx->stream>>>(ptr<const float>(pos), ptr<const float>(mass), ptr<const float>(prior), ptr<const float>(re0), ptr<const float>(im0), ptr<const float>(re1), ptr<const float>(im1), ptr<float>(position), ptr<float>(guide), ptr<float>(report), ptr<unsigned>(status), particles, p, hbar, tolerance, maxcells);
     ctx->launch_status(cudaGetLastError(),"mc_pilot_checked_time_step");return !ctx->error[0];
 }
+static bool mc_launch_mc_hydro_budget_slab(ManifoldContext* ctx, ManifoldBuffer* initial, ManifoldBuffer* stage, ManifoldBuffer* ledger, ManifoldBuffer* status, MFHydroParamsV2 p, unsigned cell_begin, unsigned cell_end) {
+    if(cell_end<=cell_begin)return true;
+    kernels::mc_hydro_budget_slab<<<(cell_end-cell_begin+255)/256,256,0,ctx->stream>>>(ptr<const MFHydroStateV2>(initial), ptr<const MFHydroStateV2>(stage), ptr<float>(ledger), ptr<unsigned>(status), p, cell_begin, cell_end);
+    ctx->launch_status(cudaGetLastError(),"mc_hydro_budget_slab");return !ctx->error[0];
+}
+static bool mc_launch_mc_gravity_compatible_slab(ManifoldContext* ctx, ManifoldBuffer* flux_initial, ManifoldBuffer* flux_stage, ManifoldBuffer* state, ManifoldBuffer* phi0, ManifoldBuffer* phi1, ManifoldBuffer* kick_work, ManifoldBuffer* out, ManifoldBuffer* status, MFHydroParamsV2 p, unsigned cell_begin, unsigned cell_end) {
+    if(cell_end<=cell_begin)return true;
+    kernels::mc_gravity_compatible_slab<<<(cell_end-cell_begin+255)/256,256,0,ctx->stream>>>(ptr<const MFHydroStateV2>(flux_initial), ptr<const MFHydroStateV2>(flux_stage), ptr<const MFHydroStateV2>(state), ptr<const float>(phi0), ptr<const float>(phi1), ptr<const float>(kick_work), ptr<MFHydroStateV2>(out), ptr<unsigned>(status), p, cell_begin, cell_end);
+    ctx->launch_status(cudaGetLastError(),"mc_gravity_compatible_slab");return !ctx->error[0];
+}
+static bool mc_launch_mc_gravity_kick_slab(ManifoldContext* ctx, ManifoldBuffer* state, ManifoldBuffer* acceleration, ManifoldBuffer* status, MFHydroParamsV2 p, unsigned cell_begin, unsigned cell_end) {
+    if(cell_end<=cell_begin)return true;
+    kernels::mc_gravity_kick_slab<<<(cell_end-cell_begin+255)/256,256,0,ctx->stream>>>(ptr<MFHydroStateV2>(state), ptr<const float>(acceleration), ptr<unsigned>(status), p, cell_begin, cell_end);
+    ctx->launch_status(cudaGetLastError(),"mc_gravity_kick_slab");return !ctx->error[0];
+}
+static bool mc_launch_mc_poisson_init_slab(ManifoldContext* ctx, ManifoldBuffer* state, ManifoldBuffer* field, ManifoldBuffer* status, MFHydroParamsV2 p, float G, unsigned halo) {
+    kernels::mc_poisson_init_slab<<<(p.n+255)/256,256,0,ctx->stream>>>(ptr<const MFHydroStateV2>(state), ptr<MRComplex>(field), ptr<unsigned>(status), p, G, halo);
+    ctx->launch_status(cudaGetLastError(),"mc_poisson_init_slab");return !ctx->error[0];
+}
+static bool mc_launch_mc_poisson_spectral_pencils(ManifoldContext* ctx, ManifoldBuffer* field, ManifoldBuffer* status, unsigned nx_global, unsigned ny_global, unsigned nz_global, float dx, unsigned yz_begin, unsigned yz_count) {
+    if(!yz_count)return true;
+    unsigned total=nx_global*yz_count;
+    kernels::mc_poisson_spectral_pencils<<<(total+255)/256,256,0,ctx->stream>>>(ptr<MRComplex>(field), ptr<unsigned>(status), nx_global, ny_global, nz_global, dx, yz_begin, yz_count);
+    ctx->launch_status(cudaGetLastError(),"mc_poisson_spectral_pencils");return !ctx->error[0];
+}
+static bool mc_launch_mc_poisson_export_slab(ManifoldContext* ctx, ManifoldBuffer* field, ManifoldBuffer* phi_padded, ManifoldBuffer* status, MFHydroParamsV2 p, unsigned halo) {
+    kernels::mc_poisson_export_slab<<<(p.n+255)/256,256,0,ctx->stream>>>(ptr<const MRComplex>(field), ptr<float>(phi_padded), ptr<unsigned>(status), p, halo);
+    ctx->launch_status(cudaGetLastError(),"mc_poisson_export_slab");return !ctx->error[0];
+}
+static bool mc_launch_mc_poisson_grad_slab(ManifoldContext* ctx, ManifoldBuffer* phi_padded, ManifoldBuffer* acceleration, ManifoldBuffer* status, MFHydroParamsV2 p, unsigned cell_begin, unsigned cell_end) {
+    if(cell_end<=cell_begin)return true;
+    kernels::mc_poisson_grad_slab<<<(cell_end-cell_begin+255)/256,256,0,ctx->stream>>>(ptr<const float>(phi_padded), ptr<float>(acceleration), ptr<unsigned>(status), p, cell_begin, cell_end);
+    ctx->launch_status(cudaGetLastError(),"mc_poisson_grad_slab");return !ctx->error[0];
+}
+static bool mc_launch_mc_project_modes_slab(ManifoldContext* ctx, ManifoldBuffer* mode_real, ManifoldBuffer* mode_imag, ManifoldBuffer* anchor_pos, ManifoldBuffer* anchor_weight, ManifoldBuffer* psi_re, ManifoldBuffer* psi_im, unsigned num_modes, unsigned anchors_per_mode, unsigned x_offset, unsigned nx_local, unsigned nx_global, unsigned ny, unsigned nz, unsigned halo, float dx, float sigma) {
+    unsigned cells=nx_local*ny*nz;if(!cells)return true;
+    kernels::mc_project_modes_slab<<<(cells+255)/256,256,0,ctx->stream>>>(ptr<const float>(mode_real), ptr<const float>(mode_imag), ptr<const float>(anchor_pos), ptr<const float>(anchor_weight), ptr<float>(psi_re), ptr<float>(psi_im), num_modes, anchors_per_mode, x_offset, nx_local, nx_global, ny, nz, halo, dx, sigma);
+    ctx->launch_status(cudaGetLastError(),"mc_project_modes_slab");return !ctx->error[0];
+}
+static bool mc_launch_mc_remap_slab_rows(ManifoldContext* ctx, ManifoldBuffer* state, ManifoldBuffer* pos, ManifoldBuffer* columns, ManifoldBuffer* rows, ManifoldBuffer* status, ManifoldBuffer* active, unsigned active_count, unsigned particles, MFHydroParamsV2 p, unsigned x_offset, unsigned halo, unsigned nx_global, float width, float mass_scale) {
+    if(!active_count)return true;
+    kernels::mc_remap_slab_rows<<<(uint64_t(active_count)*32+255)/256,256,0,ctx->stream>>>(ptr<const MFHydroStateV2>(state), ptr<const float>(pos), ptr<const float>(columns), ptr<float>(rows), ptr<unsigned>(status), ptr<const unsigned>(active), active_count, particles, p, x_offset, halo, nx_global, width, mass_scale);
+    ctx->launch_status(cudaGetLastError(),"mc_remap_slab_rows");return !ctx->error[0];
+}
+static bool mc_launch_mc_remap_slab_col_partial(ManifoldContext* ctx, ManifoldBuffer* state, ManifoldBuffer* pos, ManifoldBuffer* rows, ManifoldBuffer* partial, ManifoldBuffer* peak_vel, ManifoldBuffer* status, unsigned particles, MFHydroParamsV2 p, unsigned x_offset, unsigned halo, unsigned nx_global, float width, float mass_scale, ManifoldBuffer* active, unsigned active_count) {
+    if(!particles)return true;
+    kernels::mc_remap_slab_col_partial<<<(uint64_t(particles)*32+255)/256,256,0,ctx->stream>>>(ptr<const MFHydroStateV2>(state), ptr<const float>(pos), ptr<const float>(rows), ptr<float>(partial), ptr<float>(peak_vel), ptr<unsigned>(status), particles, p, x_offset, halo, nx_global, width, mass_scale, ptr<const unsigned>(active), active_count);
+    ctx->launch_status(cudaGetLastError(),"mc_remap_slab_col_partial");return !ctx->error[0];
+}
+static bool mc_launch_mc_remap_slab_residual(ManifoldContext* ctx, ManifoldBuffer* state, ManifoldBuffer* pos, ManifoldBuffer* rows, ManifoldBuffer* columns, ManifoldBuffer* residual, ManifoldBuffer* status, ManifoldBuffer* active, unsigned active_count, unsigned particles, MFHydroParamsV2 p, unsigned x_offset, unsigned halo, unsigned nx_global, float width, float mass_scale) {
+    if(!active_count)return true;
+    kernels::mc_remap_slab_residual<<<(uint64_t(active_count)*32+255)/256,256,0,ctx->stream>>>(ptr<const MFHydroStateV2>(state), ptr<const float>(pos), ptr<const float>(rows), ptr<const float>(columns), ptr<float>(residual), ptr<unsigned>(status), ptr<const unsigned>(active), active_count, particles, p, x_offset, halo, nx_global, width, mass_scale);
+    ctx->launch_status(cudaGetLastError(),"mc_remap_slab_residual");return !ctx->error[0];
+}
+static bool mc_launch_mc_remap_slab_moments1(ManifoldContext* ctx, ManifoldBuffer* state, ManifoldBuffer* pos, ManifoldBuffer* rows, ManifoldBuffer* ls_global, ManifoldBuffer* ref_vel, ManifoldBuffer* out_moments, ManifoldBuffer* status, unsigned particles, MFHydroParamsV2 p, unsigned x_offset, unsigned halo, unsigned nx_global, float width, float mass_scale, ManifoldBuffer* active, unsigned active_count) {
+    if(!particles)return true;
+    kernels::mc_remap_slab_moments1<<<(particles+255)/256,256,0,ctx->stream>>>(ptr<const MFHydroStateV2>(state), ptr<const float>(pos), ptr<const float>(rows), ptr<const float>(ls_global), ptr<const float>(ref_vel), ptr<float>(out_moments), ptr<unsigned>(status), particles, p, x_offset, halo, nx_global, width, mass_scale, ptr<const unsigned>(active), active_count);
+    ctx->launch_status(cudaGetLastError(),"mc_remap_slab_moments1");return !ctx->error[0];
+}
+static bool mc_launch_mc_remap_slab_moments2(ManifoldContext* ctx, ManifoldBuffer* state, ManifoldBuffer* pos, ManifoldBuffer* rows, ManifoldBuffer* ls_global, ManifoldBuffer* ref_vel, ManifoldBuffer* delta_vel, ManifoldBuffer* phi0, ManifoldBuffer* phi1, ManifoldBuffer* at_particle, ManifoldBuffer* out_var_work, ManifoldBuffer* status, unsigned particles, MFHydroParamsV2 p, unsigned x_offset, unsigned halo, unsigned nx_global, float width, float mass_scale, unsigned gravity_enabled, ManifoldBuffer* active, unsigned active_count) {
+    if(!particles)return true;
+    kernels::mc_remap_slab_moments2<<<(particles+255)/256,256,0,ctx->stream>>>(ptr<const MFHydroStateV2>(state), ptr<const float>(pos), ptr<const float>(rows), ptr<const float>(ls_global), ptr<const float>(ref_vel), ptr<const float>(delta_vel), ptr<const float>(phi0), ptr<const float>(phi1), ptr<const float>(at_particle), ptr<float>(out_var_work), ptr<unsigned>(status), particles, p, x_offset, halo, nx_global, width, mass_scale, gravity_enabled, ptr<const unsigned>(active), active_count);
+    ctx->launch_status(cudaGetLastError(),"mc_remap_slab_moments2");return !ctx->error[0];
+}
+static bool mc_launch_mc_gravity_remap_phi_sample(ManifoldContext* ctx, ManifoldBuffer* pos, ManifoldBuffer* phi0, ManifoldBuffer* phi1, ManifoldBuffer* at_particle, ManifoldBuffer* status, unsigned particles, MFHydroParamsV2 p) {
+    if(!particles)return true;
+    kernels::mc_gravity_remap_phi_sample<<<(particles+255)/256,256,0,ctx->stream>>>(ptr<const float>(pos), ptr<const float>(phi0), ptr<const float>(phi1), ptr<float>(at_particle), ptr<unsigned>(status), particles, p);
+    ctx->launch_status(cudaGetLastError(),"mc_gravity_remap_phi_sample");return !ctx->error[0];
+}
 #include "../shared/coupled_host.inc"
